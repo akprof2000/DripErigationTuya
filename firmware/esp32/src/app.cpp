@@ -98,12 +98,12 @@ void App::loop() {
       _tuya->loop();
       if (_tuya->online() && _outbox->count())
         _outbox->flush([this](JsonObjectConst d, uint32_t t) { return _tuya->push(d, t); }, _clock.unix());
-      if (_ota) _ota->tick();
     }
   } else if (_tuya && _tuya->online()) {
     _tuya->setPaused(true);    // Wi-Fi пропал — не ждём таймаута MQTT
     _tuya->setPaused(false);
   }
+  if (_ota) _ota->tick(up && _tuya->online(), _bootConfirmed);
   bool online = _tuya && _tuya->online();
   // 📡 пока устройство не привязано к Tuya — держим портал (на его странице QR привязки)
   if (_tuya && !_tuya->activated() && !_wifi.portalActive() && _upSec > 5) _wifi.startPortal(true);
@@ -155,8 +155,8 @@ void App::loop() {
 
   // 🔁 новая прошивка после OTA считается удачной, если побыла онлайн минуту
   if (!_bootConfirmed && _onlineSince && _upSec - _onlineSince > STATE_OK_AFTER_S) {
-    _bootConfirmed = true;
-    Ota::confirm();
+    _bootConfirmed = Ota::confirm();
+    if (!_bootConfirmed) _onlineSince = _upSec;   // retry validation after another online minute
   }
 }
 

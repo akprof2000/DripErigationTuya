@@ -163,11 +163,23 @@ cd emulator
 
 Эмулятор — то же устройство в приложении Smart Life: удобно гонять панель,
 команды и OTA-консоль, не трогая плату. Тесты логики:
-`cd emulator && python -m unittest discover -s tests` (53 теста).
+`cd emulator && python -m unittest discover -s tests`.
+
+## Локальная сборка прошивки 1.1.16
+
+Установите PlatformIO Core 6.2.0 в виртуальное окружение. Из корня проекта выполните:
+
+```powershell
+.venv/Scripts/python tools/deploy.py --build
+.venv/Scripts/python firmware/esp32/test/test_ota_metadata.py
+Get-FileHash -Algorithm SHA256 firmware/dist/drip_1.1.16.bin
+```
+
+Тест использует установленную при сборке ArduinoJson и компилятор C++17 на компьютере. Две независимые сборки прошивки дали контрольную сумму из [истории версий](../CHANGELOG.md).
 
 ## Локальная сборка выпуска 1.1.15
 
-Используйте чистую рабочую копию исходников этого выпуска. Для проверенной сборки на Windows использовались Python 3.12.4, zlib 1.3.1, PlatformIO Core 6.2.0, Node.js 24.14.1 и npm 11.1.0. Версии платформы ESP32 и библиотек закреплены в `firmware/esp32/platformio.ini`. Версия Ray CLI 1.7.84 закреплена в `panel/package-lock.json`.
+Используйте чистую рабочую копию коммита `5971651`. Для проверенной сборки на Windows использовались Python 3.12.4, zlib 1.3.1, PlatformIO Core 6.2.0, Node.js 24.14.1 и npm 11.1.0. Версии платформы ESP32 и библиотек закреплены в `firmware/esp32/platformio.ini`. Версия Ray CLI 1.7.84 закреплена в `panel/package-lock.json`.
 
 Запустите эти команды в PowerShell из корня репозитория.
 

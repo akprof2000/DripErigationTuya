@@ -20,12 +20,11 @@
 
 namespace {
 constexpr const char* OTA_DIR = "/ota";
-constexpr const char* APPLY = "/ota/apply.json";
 constexpr size_t BLOCK = 4096;                 // блок OTA-раздела
 constexpr uint32_t DOWNLOAD_TIMEOUT_MS = 30000;
 
 // статусы tuya.device.upgrade.status.update (tuya_ota.h)
-constexpr int ST_UPGRADING = 2, ST_DONE = 3, ST_FAILED = 4;
+constexpr int ST_UPGRADING = 2;
 constexpr int ST_DOWNLOAD_START = 10, ST_DOWNLOAD_DONE = 11, ST_DOWNLOAD_ERROR = 40;
 
 // Облако отдаёт size как число или строку — принимаем оба варианта
@@ -40,98 +39,6 @@ long numField(JsonObjectConst o, const char* key) {
 // оно оставляет её «на проверке» (ESP_OTA_IMG_PENDING_VERIFY), и откат отменяет только confirm()
 // после минуты онлайн — как задумано в ota.h. Любая перезагрузка до confirm() → откат загрузчиком.
 extern "C" bool verifyRollbackLater() { return true; }
-
-void Ota::confirm() {
-  esp_err_t e = esp_ota_mark_app_valid_cancel_rollback();
-  if (e != ESP_OK) LOG_W("ota: confirm: %s", esp_err_to_name(e));   // не «ждёт подтверждения» — норма
-}
-
-// ---------------------------------------------------------------- события облака
-void Ota::onProtocol(int protocol, JsonObjectConst data) {
-  if (protocol != 15) return;   // PRO_UPGD_REQ
-  _channel = data["firmwareType"] | 0;
-  LOG_I("ota: облако просит обновиться (канал %d)", _channel);
-}
-
-// После подключения: доложить версию, завершить прошлое обновление, спросить тихое
-void Ota::onConnected() {
-  JsonDocument res;
-  String err;
-  const String applied = readFile(cfgFs(), APPLY);
-  if (applied.length()) {
-    JsonDocument a;
-    if (deserializeJson(a, applied) == DeserializationError::Ok) {
-      JsonDocument d;
-      d["type"] = a["type"] | 0;
-      d["upgradeStatus"] = ST_DONE;
-      if (!_tuya.atopDev("tuya.device.upgrade.status.update", "4.1", d.as<JsonObjectConst>(), res, err)) {
-        LOG_W("ota: on_connected: %s", err.c_str());
-        return;
-      }
-      LOG_I("ota: обновление до %s завершено", a["version"] | "?");
-    }
-    cfgFs().remove(APPLY);
-  }
-  {
-    JsonDocument v;
-    JsonObject e = v.to<JsonArray>().add<JsonObject>();
-    e["otaChannel"] = 0;
-    e["protocolVer"] = "2.3";
-    e["baselineVer"] = "40.07";
-    e["softVer"] = _version;
-    String versions;
-    serializeJson(v, versions);
-    JsonDocument d;
-    d["versions"] = versions;   // облако ждёт строку JSON, а не массив
-    if (!_tuya.atopDev("tuya.device.versions.update", "4.1", d.as<JsonObjectConst>(), res, err)) {
-      LOG_W("ota: on_connected: %s", err.c_str());
-      return;
-    }
-  }
-  JsonDocument d;
-  d["type"] = 0;
-  if (!_tuya.atopDev("tuya.device.upgrade.silent.get", "4.4", d.as<JsonObjectConst>(), res, err)) {
-    LOG_W("ota: on_connected: %s", err.c_str());
-    return;
-  }
-  JsonObjectConst info = res.as<JsonObjectConst>();
-  if (!_waiting.isNull()) return;   // tick() will resume the already pending update
-  if (info["httpsUrl"].is<const char*>()) {
-    LOG_I("ota: есть тихое обновление до %s", info["version"] | "?");
-    run(info);
-  } else {
-    LOG_I("ota: версия %s доложена, обновлений нет", _version.c_str());
-  }
-}
-
-void Ota::tick() {
-  if (!_waiting.isNull()) {
-    if (!_tuya.online()) {
-      if (releaseNetwork) releaseNetwork();
-      return;
-    }
-    if (networkReady && !networkReady()) return;
-    run(_waiting.as<JsonObjectConst>());
-    _waiting.clear();
-    return;
-  }
-  if (_channel < 0 || _busy || !_tuya.online()) return;
-  const int ch = _channel;
-  _channel = -1;
-  JsonDocument d, res;
-  d["type"] = ch;
-  String err;
-  if (!_tuya.atopDev("tuya.device.upgrade.get", "4.4", d.as<JsonObjectConst>(), res, err)) {
-    LOG_W("ota: upgrade.get: %s", err.c_str());
-    return;
-  }
-  JsonObjectConst info = res.as<JsonObjectConst>();
-  if (!info["httpsUrl"].is<const char*>()) {
-    LOG_I("ota: обновления нет");
-    return;
-  }
-  run(info);
-}
 
 // ---------------------------------------------------------------- само обновление
 void Ota::status(int ch, int st) {
@@ -152,15 +59,6 @@ void Ota::progress(int ch, int pct) {
 }
 
 void Ota::run(JsonObjectConst info) {
-  if (networkReady && !networkReady()) {
-    _waiting.set(info);
-    if (_waiting.overflowed()) {
-      _waiting.clear();
-      if (releaseNetwork) releaseNetwork();
-      LOG_W("ota: no memory to defer download");
-    }
-    return;
-  }
   _busy = true;
   const int ch = (int)numField(info, "type");
   const long size = numField(info, "size");
@@ -196,7 +94,7 @@ void Ota::run(JsonObjectConst info) {
     status(ch, ST_DOWNLOAD_ERROR);
     status(ch, ST_FAILED);
     _busy = false;
-    if (releaseNetwork) releaseNetwork();
+    release();
     return;
   }
   status(ch, ST_DOWNLOAD_DONE);
