@@ -44,12 +44,21 @@ void Hardware::begin() {
 }
 
 // 📤 Байт PCF8574: бит = 1 → клапан закрыт (реле активны LOW)
-bool Hardware::writePcf() {
+uint8_t Hardware::relayByte() const {
   uint8_t b = 0xFF;
   for (uint8_t i = 0; i < N; i++) if (_open[i]) b &= ~(1 << i);
+  return b;
+}
+
+bool Hardware::readPcfMatches(uint8_t expected) {
+  return Wire.requestFrom((int)pins::PCF_ADDR, 1) == 1 && Wire.read() == expected;
+}
+
+bool Hardware::writePcf() {
+  uint8_t b = relayByte();
   Wire.beginTransmission(pins::PCF_ADDR);
   Wire.write(b);
-  bool ok = Wire.endTransmission() == 0;
+  bool ok = Wire.endTransmission() == 0 && readPcfMatches(b);
   if (ok != _pcfOk) {
     _pcfOk = ok;
     if (ok) LOG_I("PCF8574 снова отвечает"); else LOG_E("PCF8574: ошибка записи");
@@ -58,9 +67,22 @@ bool Hardware::writePcf() {
 }
 
 void Hardware::setValve(uint8_t i, bool open) {
-  if (i >= N || _open[i] == open) return;
+  if (!_pcfOk || i >= N || _open[i] == open) return;
   _open[i] = open;
   writePcf();
+}
+
+void Hardware::pollValves() {
+  if (!_pcfOk) {
+    for (bool& open : _open) open = false;
+    writePcf();
+    return;
+  }
+  // PCF8574 reads the levels of its eight output pins. Also catches a reset
+  // of the expander while an open relay was commanded.
+  if (readPcfMatches(relayByte())) return;
+  _pcfOk = false;
+  LOG_E("PCF8574: состояние выходов не подтверждено");
 }
 
 uint8_t Hardware::countOpen() const {
@@ -91,13 +113,7 @@ int Hardware::adc(uint8_t ch) {
     while (j >= 0 && s[j] > v) { s[j + 1] = s[j]; j--; }
     s[j + 1] = v;
   }
-  _lastRaw[ch] = s[4];
   return s[4];
-}
-
-bool Hardware::sensorsOk() const {
-  for (int v : _lastRaw) if (v > 20 && v < 4075) return true;
-  return false;
 }
 
 uint32_t Hardware::takePulses() {

@@ -79,20 +79,17 @@ copy emulator\tuya.example.json emulator\tuya.json   # Windows
 git clone https://github.com/akprof2000/DripErigationTuya.git
 cd DripErigationTuya
 python -m venv .venv
-.venv/Scripts/python -m pip install -r emulator/requirements.txt platformio
+.venv/Scripts/python -m pip install -r emulator/requirements.txt platformio==6.2.0
 
 .venv/Scripts/python tools/deploy.py --build                      # сборка → firmware/dist/drip_<версия>.bin
 .venv/Scripts/python tools/deploy.py --port COM8 --upload         # прошить (порт подставить свой)
-.venv/Scripts/python tools/deploy.py --port COM8 --fs --creds     # записать tuya.json в LittleFS
+.venv/Scripts/python tools/deploy.py --port COM8 --fs --creds     # первичная установка на чистой плате
 .venv/Scripts/python tools/deploy.py --port COM8 --monitor        # консоль платы
 ```
 
 Плата без автосброса: перед заливкой зажать **BOOT** и кратко нажать **EN**.
 
-Либо без сборки: готовый `drip_<версия>.bin` берите из
-[релизов](https://github.com/akprof2000/DripErigationTuya/releases) и шейте
-esptool (`esptool.py --port COM8 write_flash 0x10000 drip_<версия>.bin`),
-затем шаг `--fs --creds` обязателен.
+На чистой плате выполните первичную установку через PlatformIO. Команда `--upload` также устанавливает загрузчик и таблицу разделов. Образ `drip_<версия>.bin` содержит только приложение. Для работающей платы предпочтителен штатный OTA: он обновляет выбранный раздел приложения и сохраняет привязку и настройки. Команда `--fs` заменяет LittleFS целиком, включая настройки Wi-Fi, лицензию и файл прямой связи с Алисой.
 
 ## 5. Wi-Fi и привязка к Smart Life
 
@@ -108,6 +105,8 @@ esptool (`esptool.py --port COM8 write_flash 0x10000 drip_<версия>.bin`),
 
 Полив работает и без облака — облако нужно для приложения, графиков, пушей и OTA.
 
+Для смены сети на уже настроенной плате временно отключите прежнюю точку доступа. Через три минуты без связи откроется портал. Выберите новую сеть и после перезапуска проверьте свежий статус платы. Кнопка EN перезагружает контроллер. Для смены сети очистка LittleFS не нужна.
+
 ## 6. Панель устройства
 
 Стандартная панель Tuya наши 70 DP не покажет — нужна своя (папка `panel/`):
@@ -115,7 +114,7 @@ esptool (`esptool.py --port COM8 write_flash 0x10000 drip_<версия>.bin`),
 1. [MiniApp Developer Platform](https://platform.tuya.com/miniapp) →
    **Create MiniApp** → тип **Panel** → привязать к вашему PID. Запишите
    MiniApp ID и впишите его в `panel/project.tuya.json`.
-2. `cd panel && npm install`.
+2. В папке `panel/` выполните `npm ci` по `package-lock.json`.
 3. Открыть папку `panel/` в **Tuya MiniApp IDE** → войти тем же аккаунтом →
    Plugins → **Panel Tools** → выбрать виртуальное устройство продукта → отладка.
 4. Проверили → **Upload** в IDE → в консоли продукта: **Device Interaction** →
@@ -144,12 +143,8 @@ esptool (`esptool.py --port COM8 write_flash 0x10000 drip_<версия>.bin`),
 2. Консоль → продукт → **Firmware Management** → ваша прошивка →
    **Add Firmware Version**: номер, файл `drip_<версия>.bin` в поле
    **Firmware Updates**, примечание → **Save & Enabled** → **Enable**.
-3. **Firmware Update** → **New Update Deployment**: выбрать версию, метод
-   **Forced Update** + **Auto Update** (автообновление без подтверждения)
-   или **Update Notification** (кнопка в приложении) → OK → **Release** →
-   100 % (Full amount).
-4. Плата сама скачает образ во второй OTA-раздел, сверит md5 и перезагрузится;
-   если новая прошивка минуту не вышла на связь — загрузчик откатит на старую.
+3. Для испытания выберите в **Firmware Update** тестовую доставку только на ID своей платы. Сверьте модель, исходную версию и область доставки. Начинайте с закрытыми клапанами и остановленным насосом.
+4. После перезапуска проверьте версию в `sys_info.fw`, связь с Tuya, свежий опрос в Алисе и сохранность имён и режимов. Плата подтверждает новый раздел после минуты онлайн. Если загрузчик поддерживает rollback и раздел ещё в состоянии ожидания проверки, следующий перезапуск возвращает предыдущий образ. Одна минута без сети сама по себе не вызывает перезапуск.
 
 ## 9. Алиса (опционально)
 
@@ -169,6 +164,39 @@ cd emulator
 Эмулятор — то же устройство в приложении Smart Life: удобно гонять панель,
 команды и OTA-консоль, не трогая плату. Тесты логики:
 `cd emulator && python -m unittest discover -s tests` (53 теста).
+
+## Локальная сборка выпуска 1.1.15
+
+Используйте чистую рабочую копию исходников этого выпуска. Для проверенной сборки на Windows использовались Python 3.12.4, zlib 1.3.1, PlatformIO Core 6.2.0, Node.js 24.14.1 и npm 11.1.0. Версии платформы ESP32 и библиотек закреплены в `firmware/esp32/platformio.ini`. Версия Ray CLI 1.7.84 закреплена в `panel/package-lock.json`.
+
+Запустите эти команды в PowerShell из корня репозитория.
+
+```powershell
+python -m venv .venv
+.venv/Scripts/python -m pip install platformio==6.2.0
+.venv/Scripts/python tools/deploy.py --build
+.venv/Scripts/python tools/package_alice.py --output firmware/dist/drip-alice-1.1.15.zip
+
+Push-Location panel
+npm.cmd ci
+npm.cmd run check
+npm.cmd run build
+Pop-Location
+```
+
+Панель 1.0.25 собирается в `panel/dist/tuya/`. Упаковщик берёт этот каталог вместе с исходниками, тестами и конфигурацией проекта панели. Для побайтного повтора выпускного ZIP поместите в `panel/dist/tuya/` сохранённый результат выпускной сборки Ray и запустите упаковщик.
+
+```powershell
+.venv/Scripts/python tools/package_panel.py --build-time '2026-12-03 21:17:47:734' --output firmware/dist/drip-panel-1.0.25.zip
+```
+
+Упаковщик фиксирует порядок файлов, метаданные ZIP, уровень сжатия и время в `.buildHash`. Ray сохраняет абсолютные пути рабочего каталога во встроенных картах исходников. Сборка панели в другом каталоге меняет содержимое ZIP и его SHA-256. Прошивка ESP32 и ZIP Алисы совпали с выпускными файлами после сборки во временных каталогах. ZIP панели совпал после повторной упаковки сохранённой выпускной сборки Ray в отдельной временной папке.
+
+Сверьте три файла со значениями SHA-256 в [истории выпуска](../CHANGELOG.md#файлы-выпуска).
+
+```powershell
+Get-FileHash -Algorithm SHA256 firmware/dist/drip_1.1.15.bin, firmware/dist/drip-alice-1.1.15.zip, firmware/dist/drip-panel-1.0.25.zip
+```
 
 ---
 

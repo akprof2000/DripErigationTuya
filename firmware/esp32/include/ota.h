@@ -24,6 +24,8 @@ class Ota {
   void tick();                                           // из главного цикла, когда online
   bool busy() const { return _busy; }
   std::function<void()> onBeforeReboot;                  // погасить нагрузки, сохранить состояние
+  std::function<bool()> networkReady;                    // wait for optional WebSocket to release TLS
+  std::function<void()> releaseNetwork;
 
   static void confirm();                                 // текущая прошивка рабочая (отменить откат)
 
@@ -32,6 +34,7 @@ class Ota {
   String _version;
   int _channel = -1;        // ждёт выполнения задание на обновление
   bool _busy = false;
+  JsonDocument _waiting;
   void run(JsonObjectConst info);
   bool download(const String& httpsUrl, const String& httpUrl, size_t size, const String& md5, int ch, String& err);
   void status(int ch, int st);

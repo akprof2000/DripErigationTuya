@@ -3,8 +3,8 @@ import React, { useEffect, useState } from 'react';
 import { View, Text, Input, ScrollView, useQuery, navigateTo, navigateBack } from '@ray-js/ray';
 import { NavBar, Slider, Cell, CellGroup, Dialog } from '@ray-js/smart-ui';
 import { useActions, useDevice, useProps } from '@ray-js/panel-sdk';
-import { Ch, MODES, t, bedName, parseAdcRaw } from '@/lib/dp';
-import { useChannel, useBedNames, usePlants } from '@/lib/hooks';
+import { Ch, MODES, t, bedName, parseAdcRaw, parseSysInfo } from '@/lib/dp';
+import { useChannel, useBedNames, useLiveTelemetry, usePlants } from '@/lib/hooks';
 import { loadDailyFromLog, loadHourlyFromLog, loadValveDay, dayOf } from '@/lib/cloud';
 import Chart from '@/components/Chart';
 import ValveChart from '@/components/ValveChart';
@@ -16,7 +16,9 @@ import page from '../home/index.module.less';
 export default function ChannelPage() {
   const query = useQuery<{ ch?: string }>();
   const ch = Math.min(8, Math.max(1, Number(query.ch) || 1)) as Ch;
-  const { humidity, valve, mode: reported, border } = useChannel(ch);
+  const sys = parseSysInfo(useProps(p => p.sys_info as string));
+  const live = useLiveTelemetry(sys);
+  const { humidity, valve, mode: reported, border } = useChannel(ch, live, sys);
   // режим подсвечивается сразу по нажатию; подтверждение от платы приходит через облако за 1–3 с
   const [pendingMode, setPendingMode] = useState<string | null>(null);
   useEffect(() => setPendingMode(null), [reported]);
@@ -81,8 +83,10 @@ export default function ChannelPage() {
       <NavBar title={name} leftArrow onClickLeft={() => navigateBack()} />
       <View className={page.body}>
         <View className={styles.section}>
-          <Text className={styles.huge}>{humidity}%</Text>
-          <Text className={`${styles.center} ${styles.muted}`}>{t(`vs_${valve ?? 'init'}`)}</Text>
+          <Text className={styles.huge}>{humidity === undefined ? '—' : `${humidity}%`}</Text>
+          <Text className={`${styles.center} ${styles.muted}`}>
+            {live ? t(`vs_${valve ?? 'init'}`) : t('telemetry_unavailable')}
+          </Text>
         </View>
 
         <View className={styles.section}>
@@ -134,7 +138,7 @@ export default function ChannelPage() {
             ((week && daily.length === 0) || (!week && !hourly.some(v => v !== null))) && (
               <Text className={styles.muted}>{t('no_data')}</Text>
             )}
-          {!loading && !week && valveDay && (
+          {!loading && !week && valveDay && (dayBack > 0 || live) && (
             <View className={chartStyles.valveBlock}>
               <Text className={styles.sectionTitle}>{t('valve_chart')}</Text>
               <ValveChart intervals={valveDay.intervals} end={valveDay.end} />
@@ -180,7 +184,7 @@ export default function ChannelPage() {
           <Cell
             title={t('calibration')}
             label={
-              adc
+              live && adc
                 ? `${t('adc_now')} ${adc.cur} · ${t('adc_wet')} ${adc.min} · ${t('adc_dry')} ${
                     adc.max
                   }`

@@ -20,9 +20,16 @@ DEFAULTS = [
     ("Цветы", 55),
     # DEFAULTS_VER 2
     ("Патиссоны", 65), ("Кукуруза", 60), ("Базилик", 65), ("Шпинат", 70), ("Сельдерей", 70),
+    # DEFAULTS_VER 3 — стартовые пороги по относительной шкале откалиброванного датчика
+    ("Брокколи", 70), ("Цветная капуста", 70), ("Кольраби", 70), ("Лук-порей", 65),
+    ("Репа", 65), ("Редька", 65), ("Дайкон", 65), ("Пастернак", 60),
+    ("Щавель", 65), ("Кинза", 60), ("Руккола", 70),
+    ("Крыжовник", 60), ("Жимолость", 65), ("Голубика", 70), ("Ежевика", 65),
+    ("Яблоня", 55), ("Груша", 55), ("Вишня", 55), ("Слива", 60),
+    ("Розы", 60), ("Гортензии", 70), ("Пионы", 55), ("Флоксы", 65),
 ]
-DEFAULTS_VER = 2
-DEFAULTS_BY_VER = (0, 25, 30)   # сколько строк DEFAULTS было в версии N
+DEFAULTS_VER = 3
+DEFAULTS_BY_VER = (0, 25, 30, 53)   # сколько строк DEFAULTS было в версии N
 
 
 def cxx_int(s):
@@ -61,14 +68,15 @@ class Plants:
                     self.parse(f.read())
             except (OSError, ValueError):
                 pass
-        if self.items and self._ver < DEFAULTS_VER:
+        has_catalog = bool(self.items) or self._ver > 0
+        if has_catalog and self._ver < DEFAULTS_VER:
             frm = DEFAULTS_BY_VER[self._ver if self._ver >= 1 else 1]
             for name, b in DEFAULTS[frm:]:
                 if self.border(name) < 0:
                     self.items.append([name, b])
             self._ver = DEFAULTS_VER
             self.save()
-        if not self.items:
+        if not has_catalog:
             self.load_defaults()
             self.save()
         self._page_no = 0
@@ -80,7 +88,7 @@ class Plants:
 
     def parse(self, text):
         self.items = []
-        self._ver = 1   # файл без отметки — таблица первой версии
+        self._ver = 0   # непустой файл без отметки обновляется с первой версии
         for line in text.split("\n"):
             line = line.strip()
             if line.startswith("; defaults="):
@@ -101,7 +109,7 @@ class Plants:
             return False
         out = ("; Справочник растений: имя=порог влажности почвы, %\n"
                "; ниже порога (минус delta_hum) грядка поливается\n"
-               "; defaults=%d\n[plants]\n" % self._ver)
+               f"; defaults={self._ver}\n[plants]\n")
         for name, b in self.items:
             out += "%s=%d\n" % (name, b)
         try:
@@ -126,7 +134,7 @@ class Plants:
         cur = ""
         for name, b in self.items:
             e = "%s=%d" % (name, b)
-            if cur and len(cur) + 1 + len(e) > PAGE_BYTES - 8:
+            if cur and len(cur.encode("utf-8")) + 1 + len(e.encode("utf-8")) > PAGE_BYTES - 8:
                 pages.append(cur)
                 cur = ""
             cur = cur + ";" + e if cur else e

@@ -24,6 +24,7 @@ class Hardware {
   void begin();                       // пины в безопасное состояние, I2C, PCF8574, прерывание расходомера
   // 🚰 клапаны (PCF8574): запись всего байта при каждом изменении
   void setValve(uint8_t i, bool open);
+  void pollValves();                  // проверка вывода/восстановление закрытого состояния
   bool valveOpen(uint8_t i) const { return _open[i]; }
   uint8_t countOpen() const;
   void setPump(bool on);
@@ -41,8 +42,6 @@ class Hardware {
 
   // 📟 АЦП канала: мультиплексор + 20 мс + медиана из 9 (sensors.cpp)
   int adc(uint8_t ch);
-  int lastRaw(uint8_t ch) const { return _lastRaw[ch]; }
-  bool sensorsOk() const;             // хоть один канал не упёрся в край шкалы
 
   // 💧 расходомер
   uint32_t takePulses();              // импульсов с прошлого вызова
@@ -58,8 +57,9 @@ class Hardware {
   bool _open[N] = {};
   bool _pump = false, _drain = false, _fill = false;
   bool _pcfOk = false;
-  int _lastRaw[N] = {};
   uint32_t _taken = 0;
+  uint8_t relayByte() const;
+  bool readPcfMatches(uint8_t expected);
   bool writePcf();
   static void IRAM_ATTR onPulse();
 };

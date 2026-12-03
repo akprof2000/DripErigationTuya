@@ -1,0 +1,5 @@
+CREATE TABLE IF NOT EXISTS drip_alice_direct_state (
+    device_id Utf8 NOT NULL,
+    payload Utf8 NOT NULL,
+    PRIMARY KEY (device_id)
+);

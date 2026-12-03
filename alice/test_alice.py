@@ -1,9 +1,11 @@
 """Тесты навыка без сети: python -m unittest test_alice (из папки alice)."""
 import base64
+import io
 import json
 import os
 import unittest
 import urllib.parse
+from unittest.mock import patch
 
 os.environ.update({
     "TUYA_ACCESS_ID": "id", "TUYA_ACCESS_SECRET": "secret", "TUYA_DEVICE_ID": "dev1",
@@ -37,6 +39,28 @@ class FakeTuya:
         self.sent.append(cmds)
 
 
+class DiscoveryCallbackTest(unittest.TestCase):
+    def test_request_and_provider_acknowledgement(self):
+        for status, body, accepted in ((202, b'{"status":"ok"}', True),
+                                       (202, b'{"status":"error"}', False),
+                                       (200, b'{"status":"ok"}', False)):
+            response = io.BytesIO(body)
+            response.status = status
+            with self.subTest(status=status, body=body), patch.object(index.urllib.request, "urlopen",
+                                                                     return_value=response) as opener:
+                if accepted:
+                    self.assertEqual(index.post_discovery(23.5), 202)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        index.post_discovery(23.5)
+                request = opener.call_args.args[0]
+                self.assertEqual(request.method, "POST")
+                self.assertEqual(request.full_url, "https://dialogs.yandex.net/api/v1/skills/skill/callback/discovery")
+                self.assertEqual(request.get_header("Authorization"), "OAuth tok")
+                self.assertEqual(request.get_header("Content-type"), "application/json")
+                self.assertEqual(json.loads(request.data), {"ts": 23.5, "payload": {"user_id": "owner"}})
+
+
 def call(path, method="POST", body=None, token=True, query=None):
     ev = {"path": path, "httpMethod": method, "headers": {"X-Request-Id": "r1"},
           "body": json.dumps(body) if isinstance(body, dict) else (body or ""),
@@ -48,6 +72,16 @@ def call(path, method="POST", body=None, token=True, query=None):
 
 
 class MappingTest(unittest.TestCase):
+    def test_tuya_cache_respects_board_sample_and_channel_mask(self):
+        state = dict(STATUS, humidity_1=0, sys_info='{"soil_mask":1,"sampled_at":1900}')
+        current = mapping.tuya_readings(state, 2000)
+        self.assertEqual(current["humidity_1"], 0)
+        self.assertNotIn("humidity_2", current)
+        for bad in (dict(state, fault=1), dict(state, sys_info='{"sampled_at":null,"soil_mask":0}'),
+                    dict(state, sys_info='{"sampled_at":1500,"soil_mask":255}')):
+            self.assertNotIn("rain", mapping.tuya_readings(bad, 2000))
+        self.assertEqual(mapping.tuya_readings(STATUS, 2000), STATUS)
+
     def test_devices(self):
         devs = mapping.devices(STATUS)
         self.assertEqual([d["id"] for d in devs][:3], ["bed_1", "bed_1_auto", "bed_1_greenhouse"])
@@ -56,9 +90,24 @@ class MappingTest(unittest.TestCase):
         self.assertEqual(by_id["bed_3_greenhouse"], "Кабачки в парнике")
         self.assertEqual(by_id["bed_1_auto"], "Растение 1 автополив")
         self.assertEqual(by_id["all_auto"], "Автополив")
-        self.assertEqual(len(devs), 29)
+        legacy_ids = ["bed_%d%s" % (ch, suffix) for ch in range(1, 9) for suffix in ("", "_auto", "_greenhouse")]
+        legacy_ids.extend(["all", "all_auto", "all_greenhouse", "drain", "status"])
+        self.assertEqual([d["id"] for d in devs], legacy_ids + ["rain_sensor"])
         self.assertTrue(all(len(d["name"]) <= mapping.NAME_MAX for d in devs))
         self.assertEqual(by_id["all_greenhouse"], "Полив в парнике")
+
+    def test_rain_card_is_a_read_only_contact(self):
+        card = next(d for d in mapping.devices(STATUS) if d["id"] == "rain_sensor")
+        self.assertEqual((card["type"], card["name"]), ("devices.types.sensor", "Датчик дождя полива"))
+        self.assertFalse(card.get("capabilities"))
+        self.assertEqual(card["properties"], [{"type": mapping.EVENT, "retrievable": True, "reportable": True,
+                                               "parameters": {"instance": "open", "events": [
+                                                   {"value": "opened"}, {"value": "closed"}]}}])
+        for rain, expected in ((True, "opened"), (False, "closed")):
+            self.assertEqual(mapping.state("rain_sensor", {"rain": rain})["properties"][0]["state"],
+                             {"instance": "open", "value": expected})
+        for status in ({}, {"rain": "false"}):
+            self.assertEqual(mapping.state("rain_sensor", status), {"error_code": "DEVICE_UNREACHABLE"})
 
     def test_mode_switches(self):
         st = lambda d: mapping.state(d, STATUS)["capabilities"][0]["state"]["value"]
@@ -74,8 +123,15 @@ class MappingTest(unittest.TestCase):
     def test_state(self):
         s = mapping.state("bed_8", STATUS)
         self.assertEqual(s["capabilities"][0]["state"]["value"], False)
-        st = {p["state"]["instance"]: p["state"]["value"] for p in mapping.state("status", STATUS)["properties"]}
-        self.assertEqual(st, {"water_level": "low", "water_leak": "dry", "open": "opened", "humidity": 41.0})
+        card = next(d for d in mapping.devices(STATUS) if d["id"] == "status")
+        self.assertEqual([p["parameters"]["instance"] for p in card["properties"]], ["open"])
+        for rain in (False, True):
+            state = dict(STATUS, rain=rain, **{"valve_%d" % ch: "forced_close" for ch in range(1, 9)})
+            self.assertEqual(mapping.state("status", state)["properties"][0]["state"]["value"], "closed")
+            state["valve_1"] = "hyst"
+            self.assertEqual(mapping.state("status", state), {"properties": []})
+            state["valve_8"] = "open_hum"
+            self.assertEqual(mapping.state("status", state)["properties"][0]["state"]["value"], "opened")
 
     def test_commands(self):
         self.assertEqual(mapping.commands("bed_2", {"type": mapping.ON_OFF, "state": {"instance": "on", "value": True}}),
@@ -111,30 +167,91 @@ class DialogTest(unittest.TestCase):
     def test_watering(self):
         st = dict(STATUS, valve_1="open_hum", valve_3="forced_open", valve_2="close_hum", valve_5="hyst")
         a = lambda q: dialog.answer(q, st)
-        self.assertEqual(a("на каких грядках сейчас идёт полив"), "Сейчас поливаются: Растение 1, Кабачки.")
-        self.assertEqual(a("что сейчас поливается"), "Сейчас поливаются: Растение 1, Кабачки.")
+        for q in ("на каких грядках сейчас идёт полив", "что сейчас поливается"):
+            self.assertIn("Сейчас поливаются: Растение 1, Кабачки.", a(q))
+            self.assertIn("Положение клапанов неизвестно: Растение 4", a(q))
         self.assertEqual(a("поливаются ли кабачки"), "Кабачки: сейчас идёт полив.")
         self.assertEqual(a("идёт ли полив на грядке 2"), "Растение 2: сейчас полива нет.")
         q = "где идёт полив"
-        w = lambda **kw: dialog.answer(q, dict(STATUS, **kw))
+        closed = dict(STATUS, **{"valve_%d" % c: "close_hum" for c in range(1, 9)})
+        w = lambda **kw: dialog.answer(q, dict(closed, **kw))
         off = {"mode_%d" % c: "off" for c in range(1, 9)}
-        self.assertEqual(w(rain=False), "Сейчас полив не идёт: земля достаточно влажная.")
+        self.assertEqual(w(rain=False), "По данным контроллера все клапаны грядок закрыты.")
         self.assertEqual(w(rain=True), "Полив на паузе: сейчас идёт дождь.")
         self.assertEqual(w(rain=True, night=True), "Полив на паузе: сейчас ночь и идёт дождь.")
         self.assertEqual(w(rain=True, mode_2="greenhouse"),
                          "Полив на паузе: сейчас идёт дождь. Грядки в парнике поливаются как обычно.")
-        self.assertEqual(w(rain=True, run_on_rain=True), "Сейчас полив не идёт: земля достаточно влажная.")
+        self.assertEqual(w(rain=True, run_on_rain=True), "По данным контроллера все клапаны грядок закрыты.")
         self.assertEqual(w(rain=False, **off), "Полив не идёт: все грядки выключены.")
         self.assertEqual(w(rain=True, night=True, **off),
                          "Полив не идёт: все грядки выключены. Сейчас к тому же ночь и идёт дождь.")
         self.assertIn("влажность 42 %", a("какая влажность грядки 2"))
 
+    def test_rain_answers_only_for_a_current_sensor_reading(self):
+        for q in ("Идёт ли дождь?", "Что показывает датчик дождя полива?",
+                  "Алиса, спроси у Дачного полива, идёт ли сейчас дождь"):
+            self.assertEqual(dialog.answer(q, {"rain": True}), "Идёт дождь.")
+            self.assertEqual(dialog.answer(q, {"rain": False}), "Дождя нет.")
+            self.assertIn("нет показаний", dialog.answer(q, {}))
+        for q in ("Идёт ли полив в дождь?", "Поливаются ли кабачки, когда идёт дождь?"):
+            self.assertIn("клапан", self.ask(q).lower())
+            self.assertNotIn("Датчик", self.ask(q))
+
+    def test_full_summary_uses_reported_modes_valves_humidity_and_alarms(self):
+        state = dict(STATUS, **{"valve_%d" % ch: "close_hum" for ch in range(1, 9)})
+        state.update(valve_2="open_hum", valve_3="forced_open", valve_4="hyst", mode_2="greenhouse",
+                     mode_3="on", drain=True, fault=["valves", "filter_clog"])
+        for q in ("полный статус устройства капельного полива", "полный статус полива",
+                  "полный развёрнутый статус по всем грядкам", "полный статус капельного полива",
+                  "полный развернутый статус устройства капельного полива", "статус капельного полива",
+                  "что с контроллером полива на даче", "как дела на всех грядках",
+                  "Алиса, спроси у Дачного полива, дай сводку по поливу"):
+            text = dialog.answer(q, state)
+            self.assertIn("открыты клапаны грядок 2 и 3", text)
+            self.assertIn("Положение клапанов грядок 4 не определено", text)
+            self.assertIn("Идёт дождь. Идёт дренаж.", text)
+            self.assertIn("ошибка платы клапанов и засор фильтра", text)
+            self.assertIn("3. Кабачки — 43 %, полив всегда включён.", text)
+            for ch in range(1, 9):
+                self.assertIn("%d. %s — %d %%" % (ch, mapping.bed_name(state, ch), state["humidity_%d" % ch]), text)
+            self.assertNotIn("насос", text)
+        text = dialog.answer("полный статус контроллера", {})
+        self.assertIn("нет показания влажности", text)
+        self.assertNotIn("закрыты", text)
+        self.assertNotIn("аварий нет", text)
+        self.assertNotIn("сухой", text)
+
+    def test_summary_reports_day_night_permissions_separately_and_fits_a_voice_reply(self):
+        state = {"name_%d" % ch: "а" * 25 for ch in range(1, 9)}
+        state.update({"mode_%d" % ch: "on" for ch in range(1, 9)})
+        state.update(rain=True, drain=False, fault=15, valve_1="open_hum")
+        for night in (True, False):
+            text = dialog.answer("полный статус полива", dict(state, night=night, run_on_night=not night, run_on_rain=night))
+            self.assertIn("Сейчас ночь." if night else "Сейчас день.", text)
+            self.assertIn("Автополив ночью запрещён." if night else "Автополив ночью разрешён.", text)
+            self.assertIn("Автополив в дождь разрешён." if night else "Автополив в дождь запрещён.", text)
+            self.assertIn("Идёт дождь.", text)
+            self.assertLessEqual(len(text), 1024)
+        text = dialog.answer("полный статус полива", state)
+        self.assertIn("Время суток неизвестно.", text)
+        self.assertNotIn("Автополив ночью", text)
+        self.assertNotIn("Автополив в дождь", text)
+
     def test_protocol(self):
         index._tuya = FakeTuya()
-        req ={"version": "1.0", "session": {"new": False}, "request": {"original_utterance": "что растёт на грядке 3"}}
-        r, b = call("/dialog", body=req, token=False)
-        self.assertEqual(r["statusCode"], 200)
-        self.assertEqual(b["response"]["text"], "На грядке 3 — Кабачки.")
+        for number, (utterance, expected, end_session) in enumerate((
+            ("Идёт ли дождь?", "Идёт дождь.", False),
+            ("Что растёт на грядке 3?", "На грядке 3 — Кабачки.", False),
+            ("Какая пока влажность грядки 3?", "Кабачки, грядка 3: влажность 43 %.", False),
+            ("Скажи, спасибо, какая влажность грядки 3?", "Кабачки, грядка 3: влажность 43 %.", False),
+            ("Спасибо, до свидания!", "Хорошо, до связи!", True),
+        )):
+            with self.subTest(utterance=utterance):
+                req = {"version": "1.0", "session": {"new": number == 0, "message_id": number},
+                       "request": {"command": utterance.lower(), "original_utterance": utterance}}
+                r, b = call("/dialog", body=req, token=False)
+                self.assertEqual(r["statusCode"], 200)
+                self.assertEqual(b["response"], {"text": expected, "end_session": end_session})
 
 
 class ProtocolTest(unittest.TestCase):
@@ -160,6 +277,34 @@ class ProtocolTest(unittest.TestCase):
         _, b = call("/v1.0/user/devices/action", body=body)
         self.assertEqual(b["payload"]["devices"][0]["capabilities"][0]["state"]["action_result"]["status"], "DONE")
         self.assertEqual(index._tuya.sent, [{"mode_1": "off"}])
+
+    def test_tuya_callback_marks_unknown_or_offline_rain_unavailable(self):
+        with patch.object(index, "_last_push", None), patch.object(index, "post_callback") as callback:
+            for online, reading, present in ((True, False, True), (True, None, False), (False, True, False)):
+                index._tuya.is_online = online
+                index._last_push = None
+                with patch.object(index._tuya, "status", return_value={"rain": reading}):
+                    index.push_state()
+                devices = callback.call_args.args[0]
+                sensor = next(d for d in devices if d["id"] == "rain_sensor")
+                self.assertEqual(sensor["status"], "online" if present else "offline")
+                self.assertEqual(bool(sensor.get("properties")), present)
+
+    def test_tuya_controller_card_reports_only_valves_in_discovery_query_and_callback(self):
+        status = dict(STATUS, **{"valve_%d" % ch: "close_hum" for ch in range(1, 9)})
+        with patch.object(index._tuya, "status", return_value=status), patch.object(index, "_last_push", None), \
+                patch.object(index, "post_callback") as callback:
+            catalog = call("/v1.0/user/devices", "GET")[1]["payload"]["devices"]
+            card = next(d for d in catalog if d["id"] == "status")
+            self.assertEqual([p["parameters"]["instance"] for p in card["properties"]], ["open"])
+            for valve, expected in (("forced_close", "closed"), ("open_hum", "opened"), ("init", None)):
+                status["valve_3"] = valve
+                card = call("/v1.0/user/devices/query", body={"devices": [{"id": "status"}]})[1]["payload"]["devices"][0]
+                properties = [{"type": mapping.EVENT, "state": {"instance": "open", "value": expected}}] if expected else []
+                self.assertEqual(card, {"id": "status", "properties": properties})
+                index.push_state()
+                pushed = [d for d in callback.call_args.args[0] if d["id"] == "status"]
+                self.assertEqual(pushed, [dict(card, status="online")] if expected else [])
 
 
     def test_offline(self):

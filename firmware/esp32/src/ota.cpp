@@ -95,6 +95,7 @@ void Ota::onConnected() {
     return;
   }
   JsonObjectConst info = res.as<JsonObjectConst>();
+  if (!_waiting.isNull()) return;   // tick() will resume the already pending update
   if (info["httpsUrl"].is<const char*>()) {
     LOG_I("ota: есть тихое обновление до %s", info["version"] | "?");
     run(info);
@@ -104,6 +105,16 @@ void Ota::onConnected() {
 }
 
 void Ota::tick() {
+  if (!_waiting.isNull()) {
+    if (!_tuya.online()) {
+      if (releaseNetwork) releaseNetwork();
+      return;
+    }
+    if (networkReady && !networkReady()) return;
+    run(_waiting.as<JsonObjectConst>());
+    _waiting.clear();
+    return;
+  }
   if (_channel < 0 || _busy || !_tuya.online()) return;
   const int ch = _channel;
   _channel = -1;
@@ -141,6 +152,15 @@ void Ota::progress(int ch, int pct) {
 }
 
 void Ota::run(JsonObjectConst info) {
+  if (networkReady && !networkReady()) {
+    _waiting.set(info);
+    if (_waiting.overflowed()) {
+      _waiting.clear();
+      if (releaseNetwork) releaseNetwork();
+      LOG_W("ota: no memory to defer download");
+    }
+    return;
+  }
   _busy = true;
   const int ch = (int)numField(info, "type");
   const long size = numField(info, "size");
@@ -176,6 +196,7 @@ void Ota::run(JsonObjectConst info) {
     status(ch, ST_DOWNLOAD_ERROR);
     status(ch, ST_FAILED);
     _busy = false;
+    if (releaseNetwork) releaseNetwork();
     return;
   }
   status(ch, ST_DOWNLOAD_DONE);

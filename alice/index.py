@@ -1,4 +1,4 @@
-"""Навык «Умный дом» для Алисы: контроллер полива через облако Tuya.
+"""Навык «Умный дом» для Алисы: контроллер полива через Tuya или прямой WebSocket.
 
 Одна функция Яндекс Облака, вызывается двумя способами:
   * через API Gateway (api-gateway.yaml) — запросы Яндекса и привязка аккаунта (OAuth);
@@ -10,6 +10,8 @@
   ALICE_SECRET       — ключ подписи токенов (любая длинная случайная строка)
   ALICE_CLIENT_ID, ALICE_CLIENT_SECRET — те же, что в настройках авторизации навыка
   YANDEX_SKILL_ID, YANDEX_OAUTH_TOKEN  — для уведомлений об изменении состояния (callback)
+  ALICE_TRANSPORT=direct, ALICE_DIRECT_CONTROL=1 — выбор транспорта и разрешение команд
+  ALICE_DEVICE_TOKEN, ALICE_DIALOG_TOKEN — отдельные секреты платы и разговорного вебхука
 """
 import base64
 import hashlib
@@ -22,7 +24,9 @@ import urllib.parse
 import urllib.request
 
 import dialog
+import direct
 import mapping
+import voice_control
 from tuya_api import Tuya, TuyaError
 
 USER_ID = "owner"   # навык приватный, пользователь один
@@ -141,20 +145,57 @@ def oauth_token(event):
 
 
 # ---------------------------------------------------------------------- протокол «Умного дома»
+def access_authorized(event):
+    auth = _header(event, "Authorization")
+    return auth.startswith("Bearer ") and check_token(auth[7:], "access")
+
+
+def dialog_authorized(path):
+    if path == "/dialog":
+        return not direct.enabled()
+    secret = os.environ.get("ALICE_DIALOG_TOKEN", "")
+    return bool(secret and path.startswith("/dialog/")
+                and hmac.compare_digest(path[len("/dialog/"):].encode(), secret.encode()))
+
+
 def _dialog_status():
+    if direct.enabled():
+        state = direct.snapshot()["state"]
+        if state is None:
+            raise dialog.Offline()
+        return state
     dev_id = env("TUYA_DEVICE_ID")
     if not tuya().online(dev_id):
         raise dialog.Offline()
-    return tuya().status(dev_id)
+    return mapping.tuya_readings(tuya().status(dev_id), time.time())
 
 
 def smart_home(event, path):
-    if not check_token(_header(event, "Authorization").replace("Bearer ", "").strip(), "access"):
+    if not access_authorized(event):
         return resp(401, {"error": "unauthorized"})
     rid = _header(event, "X-Request-Id")
-    dev_id = env("TUYA_DEVICE_ID")
     if path.endswith("/user/unlink"):
         return resp(200, {"request_id": rid})
+    if direct.enabled():
+        deadline = time.monotonic() + direct.ACTION_BUDGET
+        if path == "/v1.0/user/devices":
+            try:
+                devices = direct.devices()
+            except Exception:
+                return resp(503, {"request_id": rid, "error": "device catalog unavailable"})
+            return resp(200, {"request_id": rid, "payload": {"user_id": USER_ID, "devices": devices}})
+        try:
+            req = json.loads(_body(event) or "{}")
+            if path == "/v1.0/user/devices/query":
+                devices = direct.query(req["devices"])
+            elif path == "/v1.0/user/devices/action":
+                devices = direct.action(rid, req["payload"]["devices"], deadline)
+            else:
+                return resp(404, {"error": "not found"})
+        except (KeyError, IndexError, ValueError, TypeError, AttributeError):
+            return resp(400, {"error": "invalid request"})
+        return resp(200, {"request_id": rid, "payload": {"devices": devices}})
+    dev_id = env("TUYA_DEVICE_ID")
     if path.endswith("/user/devices"):
         status = tuya().status(dev_id)
         return resp(200, {"request_id": rid, "payload": {"user_id": USER_ID, "devices": mapping.devices(status)}})
@@ -163,7 +204,7 @@ def smart_home(event, path):
         try:
             # облако отдаёт последние значения и у выключенного контроллера — смотрим online
             online = tuya().online(dev_id)
-            status = tuya().status(dev_id) if online else {}
+            status = mapping.tuya_readings(tuya().status(dev_id), time.time()) if online else {}
         except TuyaError:
             status, online = {}, False
         out = []
@@ -174,33 +215,29 @@ def smart_home(event, path):
             out.append(dict(id=d["id"], **mapping.state(d["id"], status)))
         return resp(200, {"request_id": rid, "payload": {"devices": out}})
     if path.endswith("/user/devices/action"):
-        req = json.loads(_body(event) or "{}")
+        try:
+            req = json.loads(_body(event) or "{}")
+            out, actions = mapping.prepare_actions(req["payload"]["devices"])
+        except (KeyError, ValueError, TypeError, AttributeError):
+            return resp(400, {"error": "invalid request"})
+        if not actions:
+            return resp(200, {"request_id": rid, "payload": {"devices": out}})
         try:
             online = tuya().online(dev_id)
         except TuyaError:
             online = False
-        out = []
-        for d in req.get("payload", {}).get("devices", []):
-            caps = []
-            for cap in d.get("capabilities", []):
-                result = {"status": "DONE"}
-                if not online:
-                    result = {"status": "ERROR", "error_code": "DEVICE_UNREACHABLE",
-                              "error_message": "контроллер полива не в сети"}
-                    caps.append({"type": cap["type"], "state": {"instance": cap["state"]["instance"],
-                                                                "action_result": result}})
-                    continue
+        for _, cmds, target in actions:
+            if not online:
+                result = {"status": "ERROR", "error_code": "DEVICE_UNREACHABLE",
+                          "error_message": "контроллер полива не в сети"}
+            else:
                 try:
-                    cmds = mapping.commands(d["id"], cap)
                     if cmds:
                         tuya().send(dev_id, cmds)
-                except ValueError as e:
-                    result = {"status": "ERROR", "error_code": "INVALID_ACTION", "error_message": str(e)}
+                    result = {"status": "DONE"}
                 except TuyaError as e:
                     result = {"status": "ERROR", "error_code": "DEVICE_UNREACHABLE", "error_message": str(e)}
-                caps.append({"type": cap["type"], "state": {"instance": cap["state"]["instance"],
-                                                            "action_result": result}})
-            out.append({"id": d["id"], "capabilities": caps})
+            target["action_result"] = result
         return resp(200, {"request_id": rid, "payload": {"devices": out}})
     return resp(404, {"error": "not found"})
 
@@ -209,30 +246,97 @@ def smart_home(event, path):
 _last_push = None   # состояние из прошлого push (живёт, пока тёплый контейнер функции)
 
 
-def push_state():
+def push_state(timer_event=None):
     global _last_push
-    status = tuya().status(env("TUYA_DEVICE_ID"))
-    devs = [dict(id=d["id"], **mapping.state(d["id"], status)) for d in mapping.devices(status)]
+    if direct.enabled():
+        skill_id = os.getenv("YANDEX_SKILL_ID")
+        if not skill_id or not os.getenv("YANDEX_OAUTH_TOKEN"):
+            return "disabled"
+        try:
+            discovery_sent = direct.push_discovery(post_discovery, skill_id, timer_event or {})
+        finally:
+            result = direct.push(post_callback)
+        return "sent" if discovery_sent else result
+    dev_id = env("TUYA_DEVICE_ID")
+    status = mapping.tuya_readings(tuya().status(dev_id), time.time())
+    online = tuya().online(dev_id)
+    devs = []
+    for d in mapping.devices(status):
+        values = mapping.state(d["id"], status)
+        if not online or values.get("error_code") == "DEVICE_UNREACHABLE":
+            devs.append({"id": d["id"], "status": "offline"})
+            continue
+        if d["id"] in ("status", "rain_sensor") and not values.get("properties"):
+            continue
+        devs.append(dict(id=d["id"], status="online", **values))
     if devs == _last_push:
         return "unchanged"   # Яндекс просит callback только при изменении состояния
+    result = post_callback(devs, time.time())
     _last_push = devs
-    body = json.dumps({"ts": time.time(), "payload": {"user_id": USER_ID, "devices": devs}}).encode()
-    url = "https://dialogs.yandex.net/api/v1/skills/%s/callback/state" % env("YANDEX_SKILL_ID")
+    return result
+
+
+def post_callback(devs, ts):
+    return _post_callback("state", ts, {"user_id": USER_ID, "devices": devs})
+
+
+def post_discovery(ts):
+    return _post_callback("discovery", ts, {"user_id": USER_ID})
+
+
+def _post_callback(kind, ts, payload):
+    body = json.dumps({"ts": ts, "payload": payload}).encode()
+    url = "https://dialogs.yandex.net/api/v1/skills/%s/callback/%s" % (env("YANDEX_SKILL_ID"), kind)
     req = urllib.request.Request(url, data=body, method="POST", headers={
         "Authorization": "OAuth " + env("YANDEX_OAUTH_TOKEN"), "Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=10) as r:
+        if r.status != 202 or json.load(r).get("status") != "ok":
+            raise RuntimeError("Яндекс не подтвердил callback")
         return r.status
 
 
 # ---------------------------------------------------------------------- вход
 def handler(event, context):
     if "messages" in event:   # таймер
-        return {"pushed": push_state()}
+        timer_event = {}
+        for message in event["messages"] or []:
+            meta = message.get("event_metadata", {})
+            if meta.get("event_type") == "yandex.cloud.events.serverless.triggers.TimerMessage":
+                timer_event = {k: v for k, v in (
+                    ("event_id", meta.get("event_id")), ("trigger_id", message.get("details", {}).get("trigger_id")),
+                    ("version_id", getattr(context, "function_version", None))) if v}
+                break
+        return {"pushed": push_state(timer_event)}
     path = event.get("path") or event.get("url") or "/"
     path = path.split("?")[0].rstrip("/")
     method = event.get("httpMethod", "GET")
-    if path.endswith("/dialog"):   # разговорный навык «Полив»
+    ctx = event.get("requestContext") or {}
+    if path == "/device/v1" and ctx.get("eventType"):
+        code, changed = direct.ws_event(ctx, _header(event, "Authorization"), _body(event))
+        if changed and direct.enabled() and os.getenv("YANDEX_SKILL_ID") and os.getenv("YANDEX_OAUTH_TOKEN"):
+            try:
+                direct.push(post_callback)
+            except Exception as exc:
+                # Уже принятый снимок сохранён, таймер повторит доставку.
+                print("direct callback:", type(exc).__name__)
+        return resp(code, "")
+    if path == "/device/v1/status" and method == "GET":
+        if not access_authorized(event):
+            return resp(401, {"error": "unauthorized"})
+        return resp(200, direct.snapshot())
+
+    if path == "/dialog" or path.startswith("/dialog/"):
+        if method != "POST" or not dialog_authorized(path):
+            return resp(404, {"error": "not found"})
         req = json.loads(_body(event) or "{}")
+        bearer = _header(event, "Authorization")
+        user = (req.get("session") or {}).get("user") or {}
+        access = user.get("access_token")
+        authorized = (isinstance(access, str) and bearer.startswith("Bearer ")
+                      and hmac.compare_digest(bearer[7:].encode(), access.encode()) and check_token(access, "access"))
+        speech = voice_control.handle(req, direct.dialog_control_enabled(), authorized)
+        if speech is not None:
+            return resp(200, speech)
         return resp(200, dialog.handle(req, _dialog_status))
     if path.endswith("/oauth/authorize"):
         return oauth_authorize(event)

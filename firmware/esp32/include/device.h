@@ -44,16 +44,21 @@ class Device {
   void tick(uint32_t nowMs, uint32_t unix);       // раз в секунду
   void setFaults(uint8_t mask);                   // rtc|sd|valves — полив останавливается
   uint8_t faults() const { return _faults; }
+  uint32_t sampledAt() const;                     // UTC последнего полного цикла, 0 — нет актуального опроса
+  uint8_t soilMask() const;
+  bool relayOpen(uint8_t i) const { return _hw.valveOpen(i); }  // команда на выходе, не расход воды
 
   // ☁️ команда из облака: code (уже проверенный dp::decode) и значение
   bool applyDp(const char* code, double number, bool flag, const String& text, uint32_t nowMs, uint32_t unix,
                String& err);
+  bool applyGroupMode(uint8_t mask, const String& mode);
   void command(const String& cmd, uint32_t nowMs, uint32_t unix);
   bool restartRequested() const { return _restart; }
 
   // 📊 отчёты: полный снимок / изменения с прошлого отчёта (ключи — коды DP, значения — формат Tuya)
   void snapshot(JsonObject out);
   bool report(JsonObject changed, bool full);
+  JsonObjectConst reportedState() const { return _lastReport.as<JsonObjectConst>(); }
   bool popEvent(String& json);                    // события по одному (DP event)
   String sysInfo(uint32_t unix, JsonObjectConst extra);
 
@@ -77,7 +82,8 @@ class Device {
   bool _restart = false;
 
   // sensors
-  int _low[NUM_CHANNELS], _high[NUM_CHANNELS], _curr[NUM_CHANNELS];
+  int _low[NUM_CHANNELS], _high[NUM_CHANNELS], _curr[NUM_CHANNELS], _humidity[NUM_CHANNELS];
+  uint32_t _sampleUnix = 0, _sampleMs = 0;
   uint8_t _loCnt[NUM_CHANNELS], _hiCnt[NUM_CHANNELS];
   int _loCand[NUM_CHANNELS], _hiCand[NUM_CHANNELS];
   // valves
@@ -114,7 +120,6 @@ class Device {
 
   void event(const char* code, JsonObjectConst fields = JsonObjectConst());
   void eventSimple(const char* code);
-  int percent(uint8_t i) const;
   void readAll();
   void setLowHigh(uint8_t i, int lo, int hi);
   bool autoExtend(uint8_t i, uint8_t confirm);

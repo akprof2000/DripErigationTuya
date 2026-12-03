@@ -2,10 +2,7 @@
 #include "device.h"
 #include "dp.h"
 #include "log.h"
-
-static int arduinoMap(long x, long inMin, long inMax, long outMin, long outMax) {
-  return (int)((x - inMin) * (outMax - outMin) / (inMax - inMin) + outMin);
-}
+#include "soil_reading.h"
 
 Device::Device(Hardware& hw, Config& cfg, fs::FS& fs, const char* statePath)
     : _hw(hw), _cfg(cfg), _fs(fs), _statePath(statePath), _fm(cfg) {}
@@ -20,7 +17,7 @@ void Device::rebootState() {
   for (uint8_t i = 0; i < NUM_CHANNELS; i++) {
     _low[i] = _cfg.channels[i].minVal;
     _high[i] = _cfg.channels[i].maxVal;
-    _curr[i] = 0;
+    _curr[i] = _humidity[i] = -1;
     _loCnt[i] = _hiCnt[i] = 0;
     _loCand[i] = _hiCand[i] = 0;
     _oldMode[i] = VState::Init;
@@ -47,7 +44,25 @@ void Device::save() {
   if (!_cfg.save(_fs, _statePath.c_str())) LOG_E("cfg: не сохранить %s", _statePath.c_str());
 }
 
-void Device::setFaults(uint8_t mask) { _faults = mask; }
+void Device::setFaults(uint8_t mask) {
+  _faults = mask;
+  if (mask) {
+    _sampleUnix = 0;
+    _recheck = true;
+  }
+}
+
+uint32_t Device::sampledAt() const {
+  return !_faults && _hw.pcfOk() && millis() - _sampleMs <= 150000UL ? _sampleUnix : 0;
+}
+
+uint8_t Device::soilMask() const {
+  uint8_t mask = 0;
+  if (sampledAt())
+    for (uint8_t i = 0; i < NUM_CHANNELS; ++i)
+      if (_humidity[i] >= 0) mask |= 1 << i;
+  return mask;
+}
 
 // ---------------------------------------------------------------- события
 void Device::event(const char* code, JsonObjectConst fields) {
@@ -76,14 +91,6 @@ bool Device::popEvent(String& json) {
 }
 
 // ---------------------------------------------------------------- датчики (sensors.cpp)
-int Device::percent(uint8_t i) const {
-  int from = _high[i] + _cfg.deltaCalib;   // сухо → 0 %
-  int to = _low[i] - _cfg.deltaCalib;      // вода → 100 %
-  if (from == to) return 0;
-  int p = arduinoMap(_curr[i], from, to, 0, 100);
-  return p < 0 ? 0 : (p > 100 ? 100 : p);
-}
-
 void Device::readAll() {
   for (uint8_t i = 0; i < NUM_CHANNELS; i++) _curr[i] = _hw.adc(i);
 }
@@ -98,6 +105,10 @@ bool Device::autoExtend(uint8_t i, uint8_t confirm) {
   if (confirm < 1) confirm = 1;
   bool changed = false;
   int val = _curr[i];
+  if (!soil::validRaw(val)) {
+    _loCnt[i] = _hiCnt[i] = 0;
+    return false;
+  }
   if (val < _low[i]) {
     if (_loCnt[i] == 0 || val > _loCand[i]) _loCand[i] = val;
     if (_loCnt[i] < 255) _loCnt[i]++;
@@ -178,6 +189,7 @@ void Device::stopPumpIfNeed() {
 
 void Device::valveOpen(uint8_t i, uint32_t nowMs, uint32_t unix) {
   _hw.setValve(i, true);
+  if (!_hw.pcfOk()) return;
   _isOpenFlag = true;
   if (_isClose[i]) {
     if (_cfg.pumpStartSec) {   // пусковое окно: насос на pump_start_sec после открытия клапана
@@ -227,8 +239,13 @@ void Device::spillageTick(uint32_t nowMs) {
 }
 
 void Device::loadsOff() {
+  _sampleUnix = 0;
   _pumpStarting = false;
-  for (uint8_t i = 0; i < NUM_CHANNELS; i++) _isClose[i] = true;
+  for (uint8_t i = 0; i < NUM_CHANNELS; i++) {
+    _isClose[i] = true;
+    _oldMode[i] = VState::Init;
+    _loCnt[i] = _hiCnt[i] = 0;
+  }
   _drainActive = _fillActive = false;
   _pump = false;
   _hw.allOff();
@@ -236,16 +253,19 @@ void Device::loadsOff() {
 
 // ---------------------------------------------------------------- главный цикл (DripIrrigation.ino)
 void Device::checkValve(uint8_t i, uint32_t nowMs, uint32_t unix) {
-  int p = percent(i);
+  int p = _humidity[i];
   const ChannelCfg& ch = _cfg.channels[i];
   const char* prev = _oldMode[i];
   const char* newState;
   bool notify;
   int action;   // 1 open, -1 close, 0 hold
   if (ch.mode == Mode::Auto || ch.mode == Mode::Greenhouse) {
-    if (p < ch.border - _cfg.deltaHum) {
+    soil::Demand demand = soil::demand(p, ch.border, _cfg.deltaHum);
+    if (demand == soil::Demand::Unavailable) {
+      action = -1; newState = VState::ForcedClose; notify = prev != VState::ForcedClose;
+    } else if (demand == soil::Demand::Open) {
       action = 1; newState = VState::OpenHum; notify = prev != VState::OpenHum;
-    } else if (p > ch.border + _cfg.deltaHum) {
+    } else if (demand == soil::Demand::Close) {
       action = -1; newState = VState::CloseHum; notify = prev != VState::CloseHum;
     } else {
       action = 0; newState = VState::Hyst;
@@ -258,12 +278,13 @@ void Device::checkValve(uint8_t i, uint32_t nowMs, uint32_t unix) {
   }
   if (action > 0) valveOpen(i, nowMs, unix);
   else if (action < 0) valveClose(i, unix);
+  if (!_hw.pcfOk()) return;
   if (notify) {
     _oldMode[i] = newState;
     JsonDocument f;
     f["ch"] = i + 1;
     f["s"] = newState;
-    f["h"] = p;
+    if (p >= 0) f["h"] = p;
     event("valve", f.as<JsonObjectConst>());
   }
 }
@@ -316,12 +337,14 @@ void Device::checkWeather(uint32_t nowMs, bool& blocked, bool& nightBlock, bool&
 
 void Device::controlValves(bool blocked, bool nightBlock, bool rainBlock, uint32_t nowMs, uint32_t unix) {
   for (uint8_t i = 0; i < NUM_CHANNELS; i++) {
+    if (!_hw.pcfOk()) return;
     const String& mode = _cfg.channels[i].mode;
     bool allowed = !blocked || (!nightBlock && rainBlock && (mode == Mode::Greenhouse || mode == Mode::On));
     if (allowed) {
       checkValve(i, nowMs, unix);
     } else {
       valveClose(i, unix);
+      if (!_hw.pcfOk()) return;
       if (_oldMode[i] != VState::ForcedClose) {
         _oldMode[i] = VState::ForcedClose;
         JsonDocument f;
@@ -365,7 +388,8 @@ void Device::dryAlerts(uint32_t nowMs) {
   String list;
   int n = 0;
   for (uint8_t i = 0; i < NUM_CHANNELS; i++) {
-    int p = percent(i);
+    int p = _humidity[i];
+    if (p < 0) continue;
     if (p > DRY_REARM_PCT) _dryAlerted[i] = false;
     if (_dryAlerted[i] || p >= DRY_ALERT_PCT || _cfg.channels[i].mode == Mode::Off) continue;
     _dryAlerted[i] = true;
@@ -424,21 +448,56 @@ void Device::tick(uint32_t nowMs, uint32_t unix) {
 
   // 📅 раз в минуту (по unix, если известно, иначе по millis)
   int32_t minute = unix ? (int32_t)(unix / 60) : (int32_t)(nowMs / 60000);
-  if (minute != _lastMinute || _recheck) {   // _recheck: режим/порог изменили из приложения
+  if (minute != _lastMinute || _recheck || nowMs - _sampleMs >= 60000UL) {
     _lastMinute = minute;
     _recheck = false;
     readAll();
     autoCalibrateBounds();
+    for (uint8_t i = 0; i < NUM_CHANNELS; ++i)
+      _humidity[i] = soil::percent(_curr[i], _low[i], _high[i], _cfg.deltaCalib);
     dryAlerts(nowMs);
     bool blocked, nightBlock, rainBlock;
     checkWeather(nowMs, blocked, nightBlock, rainBlock);
     controlValves(blocked, nightBlock, rainBlock, nowMs, unix);
+    if (!_hw.pcfOk()) {
+      setFaults(_faults | FAULT_VALVES);
+      loadsOff();
+      return;
+    }
+    _sampleMs = nowMs;
+    _sampleUnix = unix;
     flowSilenceMinute(unix);
     _cfg.flowSession = _flowSession;
   }
 }
 
 // ---------------------------------------------------------------- команды из облака
+bool Device::applyGroupMode(uint8_t mask, const String& mode) {
+  if (!mask || (mode != Mode::On && mode != Mode::Off && mode != Mode::Auto && mode != Mode::Greenhouse))
+    return false;
+  // До единственной успешной записи настроек основной цикл не увидит новые режимы.
+  String previous[NUM_CHANNELS];
+  uint8_t changed = 0;
+  bool valid = true;
+  for (uint8_t i = 0; i < NUM_CHANNELS; ++i) {
+    if (!(mask & (1u << i)) || _cfg.channels[i].mode == mode) continue;
+    previous[i] = _cfg.channels[i].mode;
+    if (previous[i] != _cfg.channels[i].mode) { valid = false; break; }
+    changed |= 1u << i;
+    _cfg.channels[i].mode = mode;
+    if (_cfg.channels[i].mode != mode) { valid = false; break; }
+  }
+  if (valid && !changed) return true;
+  _cfg.flowSession = _flowSession;
+  if (valid && _cfg.save(_fs, _statePath.c_str())) {
+    _recheck = true;
+    return true;
+  }
+  for (uint8_t i = 0; i < NUM_CHANNELS; ++i)
+    if (changed & (1u << i)) _cfg.channels[i].mode = std::move(previous[i]);
+  return false;
+}
+
 bool Device::applyDp(const char* code, double number, bool flag, const String& text, uint32_t nowMs,
                      uint32_t unix, String& err) {
   String c(code);
@@ -562,20 +621,27 @@ void Device::wizard(const String& text) {
       else { st["op"] = "calib"; st["ch"] = ch; st["step"] = "wet"; }
     } else if (wop == "calib" && step == "next" && wstep == "wet") {
       int i = wch - 1;
-      readAll();
-      _low[i] = _curr[i];
-      st["op"] = "calib"; st["ch"] = wch; st["step"] = "dry"; st["wet"] = _low[i];
+      int wet = _hw.adc(i);
+      st.set(_wizard);
+      if (soil::validRaw(wet)) {
+        st.remove("err");
+        st["step"] = "dry"; st["wet"] = wet;
+      } else st["err"] = "sensor";
     } else if (wop == "calib" && step == "next" && wstep == "dry") {
       int i = wch - 1;
-      readAll();
-      _high[i] = _curr[i];
-      st["op"] = "calib"; st["ch"] = wch; st["step"] = "finish"; st["wet"] = _wizard["wet"]; st["dry"] = _high[i];
+      int dry = _hw.adc(i);
+      st.set(_wizard);
+      if (soil::validRaw(dry)) {
+        st.remove("err");
+        st["step"] = "finish"; st["dry"] = dry;
+      } else st["err"] = "sensor";
     } else if (wop == "calib" && step == "finish" && wstep == "finish") {
       int i = wch - 1;
-      if (abs(_high[i] - _low[i]) < CALIB_MIN_SPAN) {
-        setLowHigh(i, _cfg.channels[i].minVal, _cfg.channels[i].maxVal);
+      int wet = _wizard["wet"], dry = _wizard["dry"];
+      if (abs(dry - wet) < CALIB_MIN_SPAN) {
         st["op"] = "calib"; st["ch"] = wch; st["step"] = "done"; st["ok"] = false; st["err"] = "span";
       } else {
+        setLowHigh(i, wet, dry);
         _cfg.channels[i].minVal = _low[i];
         _cfg.channels[i].maxVal = _high[i];
         save();
@@ -591,14 +657,15 @@ void Device::wizard(const String& text) {
     if (step == "start") {
       st["op"] = "search"; st["step"] = "wet";
     } else if (wop == "search" && step == "next" && wstep == "wet") {
-      readAll();
-      for (uint8_t i = 0; i < NUM_CHANNELS; i++) _searchSnapshot[i] = _curr[i];
+      for (uint8_t i = 0; i < NUM_CHANNELS; i++) _searchSnapshot[i] = _hw.adc(i);
       st["op"] = "search"; st["step"] = "dry";
     } else if (wop == "search" && step == "next" && wstep == "dry") {
-      readAll();
       int found = -1;
-      for (uint8_t i = 0; i < NUM_CHANNELS && found < 0; i++)
-        if (abs(_searchSnapshot[i] - _curr[i]) > SEARCH_DELTA) found = i;
+      for (uint8_t i = 0; i < NUM_CHANNELS && found < 0; i++) {
+        int current = _hw.adc(i);
+        if (soil::validRaw(current) && soil::validRaw(_searchSnapshot[i]) &&
+            abs(_searchSnapshot[i] - current) > SEARCH_DELTA) found = i;
+      }
       st["op"] = "search"; st["step"] = "done";
       if (found < 0) { st["ok"] = false; st["err"] = "not_found"; }
       else { st["ok"] = true; st["found"] = found + 1; }
@@ -628,13 +695,16 @@ String Device::sysInfo(uint32_t unix, JsonObjectConst extra) {
 }
 
 void Device::snapshot(JsonObject out) {
-  dp::putBool(out, "rain", _rainNow);
-  dp::putBool(out, "night", _nightNow);
+  bool sampled = sampledAt() != 0;
+  if (sampled) {
+    dp::putBool(out, "rain", _rainNow);
+    dp::putBool(out, "night", _nightNow);
+  }
   dp::putBool(out, "pump", _pump);
   dp::putEnum(out, "pump_state", pumpState());
   dp::putBool(out, "drain", _drainActive);
   dp::putBool(out, "fill", _fillActive);
-  dp::putNumber(out, "flow_rate", _flowRate);
+  if (sampled) dp::putNumber(out, "flow_rate", _flowRate);
   dp::putNumber(out, "flow_session", _flowSession);
   dp::putNumber(out, "flow_total", _cfg.flowTotal);
   const char* flags[4];
@@ -664,12 +734,16 @@ void Device::snapshot(JsonObject out) {
     uint16_t v[3] = {(uint16_t)_curr[i], (uint16_t)_low[i], (uint16_t)_high[i]};
     for (int k = 0; k < 3; k++) { raw[i * 6 + k * 2] = v[k] >> 8; raw[i * 6 + k * 2 + 1] = v[k] & 0xFF; }
   }
-  dp::putRaw(out, "adc_raw", raw, sizeof(raw));
+  if (sampled) dp::putRaw(out, "adc_raw", raw, sizeof(raw));
   char code[24];
   for (uint8_t i = 0; i < NUM_CHANNELS; i++) {
     const ChannelCfg& c = _cfg.channels[i];
-    snprintf(code, sizeof(code), "humidity_%d", i + 1); dp::putNumber(out, code, percent(i));
-    snprintf(code, sizeof(code), "valve_%d", i + 1);    dp::putEnum(out, code, _oldMode[i]);
+    if (sampled && _humidity[i] >= 0) {
+      snprintf(code, sizeof(code), "humidity_%d", i + 1); dp::putNumber(out, code, _humidity[i]);
+    }
+    if (sampled) {
+      snprintf(code, sizeof(code), "valve_%d", i + 1); dp::putEnum(out, code, _oldMode[i]);
+    }
     snprintf(code, sizeof(code), "mode_%d", i + 1);     dp::putEnum(out, code, c.mode.c_str());
     snprintf(code, sizeof(code), "border_%d", i + 1);   dp::putNumber(out, code, c.border);
     snprintf(code, sizeof(code), "name_%d", i + 1);

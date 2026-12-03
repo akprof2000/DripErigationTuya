@@ -14,24 +14,32 @@ static const struct { const char* name; uint8_t border; } DEFAULTS[] = {
     {"Цветы", 55},
     // DEFAULTS_VER 2
     {"Патиссоны", 65}, {"Кукуруза", 60}, {"Базилик", 65}, {"Шпинат", 70}, {"Сельдерей", 70},
+    // DEFAULTS_VER 3 — стартовые пороги по относительной шкале откалиброванного датчика
+    {"Брокколи", 70}, {"Цветная капуста", 70}, {"Кольраби", 70}, {"Лук-порей", 65},
+    {"Репа", 65}, {"Редька", 65}, {"Дайкон", 65}, {"Пастернак", 60},
+    {"Щавель", 65}, {"Кинза", 60}, {"Руккола", 70},
+    {"Крыжовник", 60}, {"Жимолость", 65}, {"Голубика", 70}, {"Ежевика", 65},
+    {"Яблоня", 55}, {"Груша", 55}, {"Вишня", 55}, {"Слива", 60},
+    {"Розы", 60}, {"Гортензии", 70}, {"Пионы", 55}, {"Флоксы", 65},
 };
 // 🔢 номер стандартной таблицы: старый файл на SD дополняется новыми растениями,
 // удалённые пользователем не возвращаются (добавляется только хвост после прошлой версии)
-static const uint8_t DEFAULTS_VER = 2;
-static const size_t DEFAULTS_BY_VER[] = {0, 25, 30};   // сколько строк DEFAULTS было в версии N
+static const uint8_t DEFAULTS_VER = 3;
+static const size_t DEFAULTS_BY_VER[] = {0, 25, 30, 53};   // сколько строк DEFAULTS было в версии N
 
 void Plants::begin(fs::FS& fs) {
   _fs = &fs;
   String text = readFile(fs, PATH);
-  if (text.length()) parse(text);
-  if (!_items.empty() && _ver < DEFAULTS_VER) {
+  parse(text);
+  const bool hasCatalog = !_items.empty() || _ver > 0;  // сохранённый пустой справочник тоже обновляем
+  if (hasCatalog && _ver < DEFAULTS_VER) {
     size_t from = DEFAULTS_BY_VER[_ver < 1 ? 1 : _ver];
     for (size_t i = from; i < sizeof(DEFAULTS) / sizeof(DEFAULTS[0]); i++)
       if (border(DEFAULTS[i].name) < 0) _items.push_back({DEFAULTS[i].name, DEFAULTS[i].border});
     _ver = DEFAULTS_VER;
     if (save()) LOG_I("plants: справочник дополнен до версии %u", DEFAULTS_VER);
   }
-  if (_items.empty()) {
+  if (!hasCatalog) {
     loadDefaults();
     if (save()) LOG_I("plants: создан %s (%u растений)", PATH, (unsigned)_items.size());
   } else {
@@ -49,7 +57,7 @@ void Plants::loadDefaults() {
 
 void Plants::parse(const String& text) {
   _items.clear();
-  _ver = 1;   // файл без отметки — таблица первой версии
+  _ver = 0;   // непустой файл без отметки обновляется с первой версии
   int start = 0;
   while (start < (int)text.length()) {
     int end = text.indexOf('\n', start);
@@ -87,9 +95,32 @@ String Plants::clean(const String& name) {
   return s.substring(0, 32);
 }
 
+// Arduino String::equalsIgnoreCase сравнивает побайтно. При обновлении справочника
+// пользовательская «брокколи» и стандартная «Брокколи» должны совпадать.
+static unsigned nextNameLetter(const uint8_t*& p) {
+  unsigned ch = *p++;
+  if ((ch == 0xD0 || ch == 0xD1) && (*p & 0xC0) == 0x80) {
+    ch = ((ch & 0x1F) << 6) | (*p++ & 0x3F);
+    if (ch >= u'А' && ch <= u'Я') return ch + (u'а' - u'А');
+    if (ch == u'Ё') return u'ё';
+  }
+  return (ch >= 'A' && ch <= 'Z') ? ch + ('a' - 'A') : ch;
+}
+
+static bool sameName(const String& left, const String& right) {
+  if (left.length() != right.length()) return false;
+  if (left.length() == 0) return true;
+  auto a = reinterpret_cast<const uint8_t*>(left.c_str());
+  auto b = reinterpret_cast<const uint8_t*>(right.c_str());
+  while (*a && *b) {
+    if (nextNameLetter(a) != nextNameLetter(b)) return false;
+  }
+  return *a == *b;
+}
+
 int Plants::border(const String& name) const {
   for (auto& it : _items)
-    if (it.name.equalsIgnoreCase(name)) return it.border;
+    if (sameName(it.name, name)) return it.border;
   return -1;
 }
 
@@ -125,14 +156,14 @@ bool Plants::command(const String& cmd) {
     if (!name.length() || b < 0 || b > 100) return false;
     bool found = false;
     for (auto& it : _items)
-      if (it.name.equalsIgnoreCase(name)) { it.border = b; found = true; }
+      if (sameName(it.name, name)) { it.border = b; found = true; }
     if (!found) _items.push_back({name, (uint8_t)b});
     save();
     _pageNo = 0;
   } else if (op == "del") {
     String name = clean(arg);
     for (size_t i = 0; i < _items.size(); i++)
-      if (_items[i].name.equalsIgnoreCase(name)) { _items.erase(_items.begin() + i); break; }
+      if (sameName(_items[i].name, name)) { _items.erase(_items.begin() + i); break; }
     save();
     _pageNo = 0;
   } else if (op == "reset") {

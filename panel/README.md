@@ -13,12 +13,11 @@
 
 1. На Tuya MiniApp Developer Platform создать панельный MiniApp, привязать к PID
    `0uo7msdnt2yn1lgp` (уже создан: `tyywwyyjeyzueqb7n2`, прописан в `project.tuya.json`).
-2. `npm install`, затем открыть эту папку в Tuya MiniApp IDE.
+2. `npm ci`, затем открыть эту папку в Tuya MiniApp IDE.
 3. Plugins → Panel Tools → виртуальное устройство продукта → отладка.
 
-Проверка без IDE: `npx ray build --target tuya` и
-`npx -p typescript@5.6.3 tsc --noEmit -p .` (TypeScript 4 из шаблона не читает
-свежие типы Node).
+Без IDE выполните `npm run check` для проверки типов и `npm run build` для сборки панели.
+На Node.js 24 тесты контракта показаний запускаются `node --test tests/telemetry.test.cjs`.
 
 Графики (влажность и расход по дням) берут облачную статистику DP — её нужно
 включить в консоли Tuya для DP 108 и 131–138.

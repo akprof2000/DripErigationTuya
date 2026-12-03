@@ -2,6 +2,7 @@
 растений, уведомления (alert), flow_silence без насоса, _recheck."""
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -9,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "mpy" / "lib"))
 
 from device import Device, FW_VERSION, FLOW_SILENCE_MIN  # noqa: E402
+from plants import DEFAULTS, Plants  # noqa: E402
 from spec import Spec  # noqa: E402
 from world import World, ADC_WET, ADC_DRY  # noqa: E402
 
@@ -94,7 +96,7 @@ class PlantsTest(unittest.TestCase):
         page = d.plants.page()
         self.assertTrue(page.startswith("0/"))
         self.assertIn("Томаты=60", page)
-        self.assertEqual(d.plants.size(), 30)
+        self.assertEqual(d.plants.size(), 53)
 
     def test_add_del_via_dp(self):
         w, d = make()
@@ -102,7 +104,7 @@ class PlantsTest(unittest.TestCase):
         self.assertEqual(d.plants.border("алОЭ"), 45)      # регистр не важен
         d.apply_dp("plant_cmd", "add:Алоэ=50", 0, 1_700_000_000)
         self.assertEqual(d.plants.border("Алоэ"), 50)      # обновление, не дубль
-        self.assertEqual(d.plants.size(), 31)
+        self.assertEqual(d.plants.size(), 54)
         d.apply_dp("plant_cmd", "del:алоэ", 0, 1_700_000_000)
         self.assertEqual(d.plants.border("Алоэ"), -1)
         with self.assertRaises(ValueError):
@@ -110,8 +112,38 @@ class PlantsTest(unittest.TestCase):
 
     def test_list_pages(self):
         w, d = make()
-        d.apply_dp("plant_cmd", "list:1:1699999999", 0, 1_700_000_000)  # как шлёт панель
-        self.assertTrue(d.plants.page().startswith("1/"))
+        total = int(d.plants.page().partition("|")[0].split("/")[1])
+        entries = []
+        for page in range(total):
+            d.apply_dp("plant_cmd", "list:%d:1699999999" % page, 0, 1_700_000_000)
+            header, payload = d.dp_snapshot()["plants"].split("|")
+            self.assertEqual(header, "%d/%d" % (page, total))
+            entries.extend(payload.split(";"))
+        self.assertEqual(entries, ["%s=%d" % item for item in DEFAULTS])
+
+    def test_upgrade_saved_catalog(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "plants.ini"
+            path.write_text("; defaults=2\n[plants]\nРедис=58\nброкколи=63\nАлоэ=45\n", encoding="utf-8")
+            for _ in range(2):  # обновление и повторный запуск с уже сохранённым файлом
+                catalog = Plants(str(path))
+                catalog.begin()
+                self.assertEqual(catalog.size(), 25)  # три свои записи и ещё 22 новых
+                self.assertEqual(catalog.border("Брокколи"), 63)
+                self.assertEqual(catalog.border("Редис"), 58)
+                self.assertEqual(catalog.border("Алоэ"), 45)
+                self.assertEqual(catalog.border("Кабачки"), -1)  # раньше удалены
+                self.assertEqual(catalog.border("Гортензии"), 70)
+            self.assertIn("; defaults=3\n", path.read_text(encoding="utf-8"))
+
+    def test_upgrade_empty_saved_catalog(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "plants.ini"
+            path.write_text("; defaults=2\n[plants]\n", encoding="utf-8")
+            catalog = Plants(str(path))
+            catalog.begin()
+            self.assertEqual(catalog.size(), 23)
+            self.assertEqual(catalog.border("Кабачки"), -1)
 
 
 class AlertTest(unittest.TestCase):
@@ -182,7 +214,7 @@ class RecheckTest(unittest.TestCase):
 
 class VersionTest(unittest.TestCase):
     def test_fw_version(self):
-        self.assertEqual(FW_VERSION, "1.1.11")
+        self.assertEqual(FW_VERSION, "1.1.12")
 
 
 if __name__ == "__main__":

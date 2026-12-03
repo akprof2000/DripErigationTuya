@@ -96,6 +96,8 @@ export type SysInfo = {
   sd?: number;
   valves?: number;
   sensors?: number;
+  soil_mask?: number;
+  sampled_at?: number | null;
   pulses?: number;
   last_pulse?: number;
   pending?: number;
@@ -105,7 +107,8 @@ export type SysInfo = {
 export function missingPeriph(sys: SysInfo): string[] {
   const out: string[] = [];
   if (sys.valves === 0) out.push('valves');
-  if (sys.sensors === 0) out.push('sensors');
+  if (sys.sensors === 0 && (sys.soil_mask === undefined || sys.soil_mask === 0))
+    out.push('sensors');
   if (sys.rtc === 0) out.push('rtc');
   if (sys.sd === 0) out.push('sd');
   return out;

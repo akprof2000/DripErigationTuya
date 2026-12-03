@@ -3,6 +3,7 @@
 #pragma once
 #include <Arduino.h>
 #include <ArduinoJson.h>
+#include "alice_link.h"
 #include "clock.h"
 #include "config.h"
 #include "device.h"
@@ -30,10 +31,13 @@ class App {
   Reporter _reporter;
   Tuya* _tuya = nullptr;
   Ota* _ota = nullptr;
+  AliceLink* _alice = nullptr;
 
   uint32_t _lastTick = 0;
   uint32_t _upSec = 0;             // монотонные секунды работы
   uint32_t _sysAt = 0;
+  uint8_t _lastSoilMask = 0;
+  bool _lastSampleReady = false;
   uint32_t _refreshAt = 0;         // _upSec последнего прогона полного снимка через фильтр
   bool _ntpStarted = false;
   bool _wasOnline = false;
@@ -48,7 +52,8 @@ class App {
   void onDps(JsonObjectConst dps);
   void queue(JsonObjectConst packet, bool full);   // packet: code → value (формат Tuya)
   void sendEvents();
-  void sysInfo();
+  bool addSysInfo(JsonObject packet, bool full);
+  void updateFaults();
   void shutdown();
   void tickButton();
   void tickLed(bool wifiUp);

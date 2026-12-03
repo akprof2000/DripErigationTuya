@@ -4,7 +4,8 @@ import React, { useEffect, useRef, useState } from 'react';
 import { View, Text, useQuery, navigateBack } from '@ray-js/ray';
 import { NavBar, Button, Field } from '@ray-js/smart-ui';
 import { useActions, useProps } from '@ray-js/panel-sdk';
-import { t, parseAdcRaw } from '@/lib/dp';
+import { t, parseAdcRaw, parseSysInfo } from '@/lib/dp';
+import { useLiveTelemetry } from '@/lib/hooks';
 import styles from '@/components/common.module.less';
 import page from '../home/index.module.less';
 
@@ -37,6 +38,7 @@ export default function WizardPage() {
   const ch = Number(query.ch) || 1;
   const actions = useActions();
   const state = parseState(useProps(p => p.wizard_state as string));
+  const live = useLiveTelemetry(parseSysInfo(useProps(p => p.sys_info as string)));
   const adc = parseAdcRaw(useProps(p => p.adc_raw as string))[ch - 1];
   const [waiting, setWaiting] = useState(op !== 'manual');
   const [min, setMin] = useState('');
@@ -113,7 +115,7 @@ export default function WizardPage() {
                 value={max}
                 onChange={(e: any) => setMax(String(e.detail))}
               />
-              {adc && (
+              {live && adc && (
                 <Text className={styles.muted}>
                   {t('adc_now')} {adc.cur}
                 </Text>
@@ -127,7 +129,7 @@ export default function WizardPage() {
               <Text className={`${styles.muted} ${styles.center}`}>
                 {t(`wz_${op}_${step}_hint`)}
               </Text>
-              {op === 'calib' && adc && (
+              {op === 'calib' && live && adc && (
                 <Text className={`${styles.muted} ${styles.center}`}>
                   {t('adc_now')} {adc.cur}
                   {state.wet !== undefined ? ` · ${t('adc_wet')} ${state.wet}` : ''}

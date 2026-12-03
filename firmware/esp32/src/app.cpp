@@ -39,8 +39,10 @@ void App::setup() {
   _cfg.load(dataFs(), STATE);
   _dev = new Device(_hw, _cfg, dataFs(), STATE);
   _dev->begin();
+  updateFaults();
   _outbox = new Outbox(dataFs(), PENDING_PATH);
   _outbox->begin();
+  _alice = AliceLink::open();
 
   String pid, uuid, authkey;
   if (loadCreds(pid, uuid, authkey)) {
@@ -53,6 +55,10 @@ void App::setup() {
     _wifi.setQrUrl(_tuya->qrUrl());   // QR привязки — на странице портала
     _ota = new Ota(*_tuya, FW_VERSION);
     _ota->onBeforeReboot = [this]() { shutdown(); };
+    if (_alice) {
+      _ota->networkReady = [this]() { return _alice->pauseForOta(); };
+      _ota->releaseNetwork = [this]() { _alice->resume(); };
+    }
     _tuya->onProtocol = [this](int p, JsonObjectConst d) { _ota->onProtocol(p, d); };
   } else {
     LOG_W("tuya: нет /tuya.json (pid, uuid, authkey) — работаем без облака");
@@ -66,10 +72,17 @@ void App::setup() {
 void App::loop() {
   esp_task_wdt_reset();
   uint32_t ms = millis();
-  if (ms - _lastTick < TICK_MS) { delay(5); return; }
+  if (ms - _lastTick < TICK_MS) {
+    if (_alice) _alice->handle(*_dev, _hw.pcfOk());   // one queued action between valve ticks
+    delay(5);
+    return;
+  }
   _lastTick += TICK_MS;
   if (ms - _lastTick > 5 * TICK_MS) _lastTick = ms;   // долгий сетевой вызов — не догоняем тики
   _upSec++;
+
+  _hw.pollValves();
+  updateFaults();
 
   bool up = _wifi.tick();
   if (_wifi.portalSaved()) {   // в портале сохранили сеть — перезагружаемся на неё
@@ -99,18 +112,17 @@ void App::loop() {
     _onlineSince = online ? _upSec : 0;
   }
 
-  // 🩺 блокирующие аварии: клапаны (PCF8574) и время (ни DS3231, ни NTP)
-  uint8_t faults = (_hw.faultValves() ? FAULT_VALVES : 0) | (_clock.faultRtc() ? FAULT_RTC : 0);
-  if (faults != _dev->faults()) {
-    _dev->setFaults(faults);
-    LOG_W("Аварии: %s%s", (faults & FAULT_VALVES) ? "клапаны " : "", (faults & FAULT_RTC) ? "время " : "");
-  }
+  updateFaults();
   // millis() заново: команды из облака (applyDp) ставят таймеры позже `ms`, иначе разница уходит в минус
+  if (_alice) _alice->handle(*_dev, _hw.pcfOk());
   _dev->tick(millis(), _clock.unix());
 
   JsonDocument changed;
   JsonObject ch = changed.to<JsonObject>();
-  if (_dev->report(ch, false)) queue(ch, false);
+  _dev->report(ch, false);
+  if (_alice) _alice->publish(*_dev, _dev->reportedState(), ch);
+  bool qualityChanged = addSysInfo(ch, false);
+  if (ch.size()) queue(ch, qualityChanged);
   // 🔄 фильтр видит только изменившиеся DP, поэтому раз в минуту прогоняем полный снимок:
   // иначе постоянное значение (та же влажность 44 % часами) не попадало бы в облачную
   // статистику по maxAge, и в почасовых графиках панели были бы дыры
@@ -122,7 +134,6 @@ void App::loop() {
     queue(a, false);
   }
   sendEvents();
-  if (_upSec - _sysAt >= SYS_INFO_EVERY_S || _sysAt == 0) sysInfo();
 
 #if LOG_LEVEL >= 4
   if (_upSec % 2 == 0) {   // отладка датчиков: сырые АЦП всех каналов
@@ -149,6 +160,14 @@ void App::loop() {
   }
 }
 
+void App::updateFaults() {
+  uint8_t faults = (_hw.faultValves() ? FAULT_VALVES : 0) | (_clock.faultRtc() ? FAULT_RTC : 0);
+  if (faults != _dev->faults()) {
+    _dev->setFaults(faults);
+    LOG_W("Аварии: %s%s", (faults & FAULT_VALVES) ? "клапаны " : "", (faults & FAULT_RTC) ? "время " : "");
+  }
+}
+
 // ---------------------------------------------------------------- облако
 void App::onConnected() {
   if (_wifi.portalActive() && _wifi.connected()) _wifi.stopPortal();   // привязаны — портал больше не нужен
@@ -157,8 +176,9 @@ void App::onConnected() {
   JsonDocument full;
   JsonObject o = full.to<JsonObject>();
   _dev->report(o, true);
+  if (_alice) _alice->publish(*_dev, _dev->reportedState(), o);
+  addSysInfo(o, true);
   queue(o, true);
-  sysInfo();
   LOG_I("облако: подключено, из очереди отправлено %u, свободно %u байт", (unsigned)pending,
         (unsigned)ESP.getFreeHeap());
   if (_ota) _ota->onConnected();
@@ -185,6 +205,7 @@ void App::onDps(JsonObjectConst dps) {
     JsonDocument changed;
     JsonObject ch = changed.to<JsonObject>();
     _dev->report(ch, false);
+    if (_alice) _alice->publish(*_dev, _dev->reportedState(), ch);
     // ✅ подтверждение команды: приложение повторяет её, пока устройство не вернёт то же значение
     JsonDocument snapDoc;
     JsonObject snap = snapDoc.to<JsonObject>();
@@ -193,6 +214,7 @@ void App::onDps(JsonObjectConst dps) {
       const char* code = c.as<const char*>();
       if (!snap[code].isNull()) ch[code] = snap[code];
     }
+    addSysInfo(ch, false);
     if (ch.size()) queue(ch, true);
     sendEvents();
   }
@@ -230,22 +252,34 @@ void App::sendEvents() {
   }
 }
 
-void App::sysInfo() {
-  _sysAt = _upSec ? _upSec : 1;
+bool App::addSysInfo(JsonObject packet, bool full) {
+  uint32_t sampled = _dev->sampledAt();
+  uint8_t mask = _dev->soilMask();
+  bool changed = _lastSampleReady != bool(sampled) || mask != _lastSoilMask;
+  if (!full && !changed && _sysAt && _upSec - _sysAt < SYS_INFO_EVERY_S) return false;
+  // Tuya retains individual DPs. Recovery must replace every newly available
+  // reading in the same report as its validity bit, even below reporter.delta.
+  if (changed && !full) _dev->snapshot(packet);
+  _lastSoilMask = mask;
+  _lastSampleReady = bool(sampled);
+  _sysAt = _upSec;
   JsonDocument extra;
   extra["heap"] = ESP.getFreeHeap();
+  extra["heap_min"] = ESP.getMinFreeHeap();
+  extra["heap_max_block"] = ESP.getMaxAllocHeap();
   extra["rssi"] = _wifi.rssi();
   extra["sd"] = sdPresent() ? 1 : 0;
   extra["pending"] = _outbox->count();
   extra["rtc"] = _clock.rtcPresent() ? 1 : 0;
   extra["valves"] = _hw.pcfOk() ? 1 : 0;
-  extra["sensors"] = _hw.sensorsOk() ? 1 : 0;
-  JsonDocument p;
-  JsonObject o = p.to<JsonObject>();
-  dp::putString(o, "sys_info", _dev->sysInfo(_clock.unix(), extra.as<JsonObjectConst>()));
-  queue(o, true);
-  LOG_I("sys_info: свободно %u байт, rssi %d, очередь %u", (unsigned)ESP.getFreeHeap(), _wifi.rssi(),
-        (unsigned)_outbox->count());
+  extra["sensors"] = mask == 0xff ? 1 : 0;
+  extra["soil_mask"] = mask;
+  if (sampled) extra["sampled_at"] = sampled;
+  else extra["sampled_at"] = nullptr;
+  dp::putString(packet, "sys_info", _dev->sysInfo(_clock.unix(), extra.as<JsonObjectConst>()));
+  LOG_I("sys_info: heap %u, min %u, max block %u, rssi %d, очередь %u", (unsigned)ESP.getFreeHeap(),
+        (unsigned)ESP.getMinFreeHeap(), (unsigned)ESP.getMaxAllocHeap(), _wifi.rssi(), (unsigned)_outbox->count());
+  return changed;
 }
 
 void App::shutdown() {

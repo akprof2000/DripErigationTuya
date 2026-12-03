@@ -1,16 +1,51 @@
 // Хуки панели поверх SDM: чтение DP в «человеческом» виде и названия грядок.
 import { useEffect, useState, useCallback } from 'react';
 import { useProps, useDevice, useActions } from '@ray-js/panel-sdk';
-import { Ch, scaled, parseSysInfo } from './dp';
+import { Ch, SysInfo, scaled, parseSysInfo } from './dp';
+import { isTelemetryLive, MAX_CLOCK_LEAD_MS, MAX_SAMPLE_AGE_MS, soilHumidity } from './telemetry';
 import { loadNames, saveNames } from './cloud';
 
 /** Все DP одной грядки. */
-export function useChannel(ch: Ch) {
-  const humidity = useProps(p => p[`humidity_${ch}`] as number) ?? 0;
+export function useChannel(ch: Ch, live: boolean, sys: SysInfo) {
+  const humidity = useProps(p => p[`humidity_${ch}`] as number | undefined);
   const valve = useProps(p => p[`valve_${ch}`] as string);
   const mode = useProps(p => p[`mode_${ch}`] as string);
   const border = useProps(p => p[`border_${ch}`] as number) ?? 0;
-  return { humidity, valve, mode, border };
+  return {
+    humidity: soilHumidity(ch, humidity, sys, live),
+    valve: live ? valve : undefined,
+    mode,
+    border,
+  };
+}
+
+export function useLiveTelemetry(sys: SysInfo) {
+  const online = useDevice(d => d.devInfo?.isOnline);
+  const [revision, refresh] = useState(0);
+  const sampledAt = sys.sampled_at;
+
+  useEffect(() => {
+    if (
+      online === false ||
+      typeof sampledAt !== 'number' ||
+      !Number.isSafeInteger(sampledAt) ||
+      sampledAt <= 0
+    ) {
+      return undefined;
+    }
+    const now = Date.now();
+    const startsAt = sampledAt * 1000 - MAX_CLOCK_LEAD_MS;
+    const expiresAt = sampledAt * 1000 + MAX_SAMPLE_AGE_MS + 1;
+    const nextChange = now < startsAt ? startsAt : expiresAt;
+    if (nextChange <= now) return undefined;
+    const timer = setTimeout(
+      () => refresh(value => value + 1),
+      Math.min(nextChange - now, MAX_SAMPLE_AGE_MS)
+    );
+    return () => clearTimeout(timer);
+  }, [online, sampledAt, revision]);
+
+  return isTelemetryLive(sys, online, Date.now());
 }
 
 /** Общий статус контроллера. */
