@@ -216,6 +216,7 @@ class DialogTest(unittest.TestCase):
             self.assertIn("Положение клапанов грядок 4 не определено", text)
             self.assertIn("Идёт дождь. Идёт дренаж.", text)
             self.assertIn("ошибка платы клапанов и засор фильтра", text)
+            self.assertIn("2. %s — 42 %%, автополив парник." % mapping.bed_name(state, 2), text)
             self.assertIn("3. Кабачки — 43 %, полив всегда включён.", text)
             for ch in range(1, 9):
                 self.assertIn("%d. %s — %d %%" % (ch, mapping.bed_name(state, ch), state["humidity_%d" % ch]), text)

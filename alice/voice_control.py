@@ -31,16 +31,23 @@ NUMBERS = ("один одна первой первую первая", "два �
            "три третьей третью третья", "четыре четвертой четвертую четвертая",
            "пять пятой пятую пятая", "шесть шестой шестую шестая",
            "семь седьмой седьмую седьмая", "восемь восьмой восьмую восьмая")
-ALL = {"везде", "на всех грядках", "для всех грядок", "все грядки"}
-MODES = {"полив": "on", "автополив": "auto", "режим парник": "greenhouse",
+ALL = {"везде", "на всех грядках", "на все грядки", "для всех грядок", "все грядки"}
+GLOBAL_MODES = {"автополив": "auto", "автополив парник": "greenhouse",
+                "автопалив парник": "greenhouse", "автополив в парнике": "greenhouse"}
+MODES = {**GLOBAL_MODES, "полив": "on", "режим парник": "greenhouse",
          "режим парника": "greenhouse", "полив в парнике": "greenhouse"}
-MODE_NAMES = {"on": "постоянный полив", "off": "выключено", "auto": "автополив", "greenhouse": "парник"}
+MODE_NAMES = {"on": "постоянный полив", "off": "выключено", "auto": "автополив",
+              "greenhouse": "автополив парник"}
 VERBS = r"(?:включи|выключи|отключи)"
-INF_AUTOWATER = re.compile(r"^(включи|выключи)ть (?=автополив\b)")
+MODE_PATTERN = "|".join(re.escape(subject) for subject in sorted(MODES, key=len, reverse=True))
+COMMAND = re.compile(rf"({VERBS}) ({MODE_PATTERN})(?: (.+))?")
+AUTOWATER = r"(?:автополив|автопалив парник)"
+INF_AUTOWATER = re.compile(rf"^(включи|выключи)ть (?={AUTOWATER}\b)")
 SYNTAX = "Скажите, например, «включи автополив» для всех грядок или «включи автополив на огурцах»."
+SKILL_NAME = r'[«"]?(?:дачный|капельный) полив[»"]?'
 ACTIVATION = re.compile(
-    r'^(?:алиса[, ]+)?(?:(?:попроси|скажи) (?:навык )?[«"]?дачный полив[»"]?'
-    r'|(?:спроси|узнай) у (?:навыка [«"]?дачный полив[»"]?|дачного полива))[, :]+',
+    rf'^(?:алиса[, ]+)?(?:(?:попроси|скажи) (?:навык )?{SKILL_NAME}'
+    rf'|(?:спроси|узнай) у (?:навыка {SKILL_NAME}|(?:дачного|капельного) полива))[, :]+',
 )
 
 
@@ -98,17 +105,19 @@ def _bed(label, state):
 def plan(text, state):
     if text in ("выключи полив", "выключи везде"):
         return "off", [0]
-    if text in ("включи автополив", "выключи автополив"):
-        return ("auto" if text.startswith("включи ") else "off"), [0]
-    match = re.fullmatch(r"(включи|выключи|отключи) (полив в парнике|режим парника?|автополив|полив) (.+)", text)
+    match = COMMAND.fullmatch(text)
     if not match:
         raise ValueError(SYNTAX)
     verb, subject, target = match.groups()
     mode = MODES[subject] if verb == "включи" else "off"
+    if target is None:
+        if subject in GLOBAL_MODES and verb != "отключи":
+            return mode, [0]
+        raise ValueError(SYNTAX)
     if re.search(r"\b(?:не|без|если|до|через|пока|потом|затем|завтра|сегодня|секунд\w*|минут\w*|"
                  r"час(?:а|ов)?|дней|включи(?:ть)?|выключи(?:ть)?|отключи)\b", target):
         raise ValueError("Команда не отправлена. Я могу переключить режим сейчас без таймера и условий.")
-    if verb == "включи" and subject == "автополив" and (target == "кроме" or target.startswith("кроме ")):
+    if verb == "включи" and subject in GLOBAL_MODES and (target == "кроме" or target.startswith("кроме ")):
         target = "на всех грядках " + target
     group, sep, exceptions = target.partition(" кроме")
     if sep:
@@ -163,7 +172,7 @@ def handle(req, enabled, authorized):
         return None
     original = _utterance(request.get("original_utterance"))
     command = _utterance(request.get("command"))
-    if not any(re.search(r"\b(?:(?:включить|выключить) автополив|включи|выключи|отключи|"
+    if not any(re.search(rf"\b(?:(?:включить|выключить) {AUTOWATER}|включи|выключи|отключи|"
                          r"включай|выключай|отключай)\b", t) for t in (original, command)):
         return None
     parsed_command = INF_AUTOWATER.sub(r"\1 ", command, count=1)

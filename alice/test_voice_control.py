@@ -12,11 +12,22 @@ import voice_control
 from test_direct import MemoryStore, snapshot
 
 
+class VoiceControlStore(MemoryStore):
+    def __init__(self):
+        super().__init__()
+        self.lock = threading.Lock()
+
+    def update(self, key, transition, timeout=None):
+        # Параллельные ACK не должны перезаписывать квитанции друг друга.
+        with self.lock:
+            return super().update(key, transition, timeout)
+
+
 class VoiceControlTest(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(os.environ, {"ALICE_TRANSPORT": "direct", "ALICE_DIALOG_CONTROL": "1",
                                                    "ALICE_DIRECT_CONTROL": "1", "ALICE_DIALOG_TOKEN": "webhook"}))
-        self.store = MemoryStore()
+        self.store = VoiceControlStore()
         self.store.row = {"state": dict(snapshot(), name_1="Огурцы", name_2="Томаты", name_4="Клубника"),
                           "connection": "plate", "seen_at": time.time()}
         self.enterContext(patch.object(direct, "get_store", return_value=self.store))
@@ -50,7 +61,8 @@ class VoiceControlTest(unittest.TestCase):
         cases = [("включи полив на огурцах", {"mode_1": "on"}), ("включи автополив на огурцах", {"mode_1": "auto"}),
                  ("выключи полив везде", {"mode_all": "off"}), ("включи автополив на всех грядках", {"mode_all": "auto"}),
                  ("включи режим парник на грядке номер 3", {"mode_3": "greenhouse"}),
-                 ("включи полив в парнике на клубнике", {"mode_4": "greenhouse"})]
+                 ("включи полив в парнике на клубнике", {"mode_4": "greenhouse"}),
+                 ("включи автополив в парнике на огурцах", {"mode_1": "greenhouse"})]
         for mid, (phrase, expected) in enumerate(cases):
             response = self.talk(phrase, mid=mid)
             self.assertIn("подтвердил", response["response"]["text"])
@@ -74,6 +86,7 @@ class VoiceControlTest(unittest.TestCase):
     def test_infinitive_autowater_commands(self):
         cases = (
             ("включить автополив на всех грядках", "Алиса, попроси Дачный полив включить автополив на всех грядках", "auto"),
+            ("включить автопалив парник", "Алиса, попроси Дачный полив включить автопалив парник", "greenhouse"),
             ("выключить автополив", "Алиса, попроси Дачный полив выключить автополив", "off"),
             ("включить автополив", "Включить автополив!", "auto"),
             ("выключить автополив", "Выключить автополив", "off"),
@@ -83,6 +96,20 @@ class VoiceControlTest(unittest.TestCase):
                 answer = self.talk(command, mid=mid, request={"original_utterance": original})["response"]["text"]
                 self.assertIn("подтвердил", answer)
         self.assertEqual(self.sent, [{"mode_all": mode} for _, _, mode in cases])
+
+    def test_greenhouse_autowater_accepts_the_drip_irrigation_skill_alias(self):
+        command = "включи автополив парник на все грядки"
+        for mid, activation in enumerate(("Алиса, попроси Капельный полив, ",
+                                          "Алиса, спроси у Капельного полива: ",
+                                          "Алиса, спроси у навыка «Капельный полив»: ")):
+            with self.subTest(activation=activation):
+                answer = self.talk(command, mid=mid,
+                                   request={"original_utterance": activation + command})["response"]["text"]
+                self.assertIn("подтвердил режим «автополив парник»", answer)
+        result = self.talk(command, mid=3,
+                           request={"original_utterance": "Алиса, попроси Капельный полив не " + command})
+        self.assertIn("Команда не отправлена", result["response"]["text"])
+        self.assertEqual(self.sent, [{"mode_all": "greenhouse"}] * 3)
 
     def test_unsafe_infinitive_utterances_do_not_send(self):
         cases = (
@@ -115,6 +142,7 @@ class VoiceControlTest(unittest.TestCase):
     def test_group_capable_board_applies_the_sequence_to_the_selected_beds(self):
         self.store.row["state"]["group_modes"] = True
         modes = ["off"] * 8
+
         def apply(connection, frame, timeout):
             for dp, value in frame["commands"].items():
                 if dp == "mode_group":
@@ -126,19 +154,56 @@ class VoiceControlTest(unittest.TestCase):
                 else:
                     modes[int(dp.removeprefix("mode_")) - 1] = value
             return self.board(connection, frame, timeout)
+
         with patch.object(direct, "send", side_effect=apply):
-            for mid, (phrase, expected) in enumerate((
-                ("включи автополив на всех грядках", ["auto"] * 8),
-                ("выключи полив", ["off"] * 8),
-                ("включи режим парник на огурцах", ["greenhouse"] + ["off"] * 7),
-                ("включи автополив на всех грядках, кроме огурцов", ["greenhouse"] + ["auto"] * 7),
-                ("выключи полив везде", ["off"] * 8),
-            )):
+            sequence = (
+                ("включи автополив на всех грядках", {"mode_all": "auto"}, ["auto"] * 8),
+                ("выключи полив", {"mode_all": "off"}, ["off"] * 8),
+                ("включи режим парник на огурцах", {"mode_1": "greenhouse"}, ["greenhouse"] + ["off"] * 7),
+                ("включи автополив на всех грядках, кроме огурцов", {"mode_group": {"mask": 254, "mode": "auto"}},
+                 ["greenhouse"] + ["auto"] * 7),
+                ("выключи полив везде", {"mode_all": "off"}, ["off"] * 8),
+            )
+            for mid, (phrase, commands, expected) in enumerate(sequence):
                 with self.subTest(phrase=phrase):
-                    self.assertIn("подтвердил", self.talk(phrase, mid=mid)["response"]["text"])
+                    answer = self.talk(phrase, mid=mid)["response"]["text"]
+                    self.assertIn("подтвердил", answer)
+                    self.assertEqual(self.sent[mid:], [commands])
                     self.assertEqual(modes, expected)
-        self.assertEqual(self.sent, [{"mode_all": "auto"}, {"mode_all": "off"}, {"mode_1": "greenhouse"},
-                                     {"mode_group": {"mask": 254, "mode": "auto"}}, {"mode_all": "off"}])
+
+            greenhouse_commands = (
+                "включи автополив парник на все грядки",
+                "включи автополив парник на всех грядках",
+                "включи автополив в парнике",
+                "включи автополив парник",
+                "включи автопалив парник на все грядки",
+                "включи автопалив парник",
+            )
+            for mid, phrase in enumerate(greenhouse_commands, start=len(sequence)):
+                with self.subTest(phrase=phrase):
+                    modes[:] = ["off"] * 8
+                    answer = self.talk(phrase, mid=mid)["response"]["text"]
+                    self.assertIn("подтвердил режим «автополив парник»", answer)
+                    self.assertEqual(self.sent[mid:], [{"mode_all": "greenhouse"}])
+                    self.assertEqual(modes, ["greenhouse"] * 8)
+
+    def test_greenhouse_autowater_with_exclusions_uses_only_selected_beds(self):
+        self.store.row["state"]["group_modes"] = True
+        cases = ("включи автополив парник на все грядки, кроме огурцов и томатов",
+                 "включи автополив в парнике, кроме огурцов и томатов")
+        for mid, phrase in enumerate(cases):
+            with self.subTest(phrase=phrase):
+                answer = self.talk(phrase, mid=mid)["response"]["text"]
+                self.assertIn("3, 4, 5, 6, 7, 8", answer)
+        self.assertEqual(self.sent, [{"mode_group": {"mask": 252, "mode": "greenhouse"}}] * len(cases))
+
+    def test_parnik_can_still_be_the_name_of_one_bed(self):
+        self.store.row["state"]["name_3"] = "Парник"
+        answer = self.talk("включи автополив на парнике")["response"]["text"]
+        self.assertIn("подтвердил режим «автополив»", answer)
+        answer = self.talk("включи автополив парник", mid=1)["response"]["text"]
+        self.assertIn("подтвердил режим «автополив парник»", answer)
+        self.assertEqual(self.sent, [{"mode_3": "auto"}, {"mode_all": "greenhouse"}])
 
     def test_controller_only_home_catalog_preserves_dialog_group_commands(self):
         self.store.row["state"]["group_modes"] = True
@@ -214,6 +279,8 @@ class VoiceControlTest(unittest.TestCase):
         for mid, phrase in enumerate((
             "включи автополив на всех грядках кроме", "включи автополив на всех грядках кроме неизвестной",
             "включи автополив на всех грядках кроме томатов и", "включи автополив на клубнике",
+            "включи автополив парник на неизвестной грядке", "включи автополив в парнике на неизвестной грядке",
+            "включи автополив парник на все грядки кроме неизвестной",
             "выключи полив везде на пять минут", "включи автополив на огурцах через час",
             "включи автополив на", "выключи автополив если дождь", "выключи автополив на",
             "не включи полив везде", "не включай полив на огурцах", "включи полив везде?",
