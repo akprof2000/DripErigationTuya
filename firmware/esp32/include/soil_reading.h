@@ -5,8 +5,10 @@ namespace soil {
 constexpr bool validRaw(int raw) { return raw > 20 && raw < 4075; }
 
 inline int percent(int raw, int wet, int dry, int margin) {
-  int from = dry + margin, to = wet - margin;
-  if (!validRaw(raw) || from == to || wet == dry) return -1;
+  if (!validRaw(raw) || wet == dry) return -1;
+  const int offset = dry > wet ? margin : -margin;
+  const int from = dry + offset, to = wet - offset;
+  if (from == to) return -1;
   int value = (raw - from) * 100 / (to - from);
   return value < 0 ? 0 : (value > 100 ? 100 : value);
 }

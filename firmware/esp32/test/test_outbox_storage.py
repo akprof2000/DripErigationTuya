@@ -15,16 +15,27 @@ STUBS = {
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cmath>
 #include <map>
 #include <string>
 class String : public std::string {
  public:
   using std::string::string;
   using std::string::operator=;
+  String(std::string s) : std::string(std::move(s)) {}
+  bool isEmpty() const {return empty();}
+  size_t write(uint8_t c) {push_back(char(c)); return 1;}
+  size_t write(const uint8_t* data,size_t n) {append((const char*)data,n); return n;}
+  int lastIndexOf(char c) const {return int(rfind(c));}
+  String substring(size_t start, size_t end=npos) const {return substr(start,end-start);}
+  long toInt() const {return std::atol(c_str());}
   bool reserve(size_t n) {std::string::reserve(n); return true;}
   bool concat(const char* p) {append(p); return true;}
   bool concat(const char* p,size_t n) {assert(p[n]=='\0'); append(p,n); return true;}
 };
+inline String operator+(const String& s, int n) {return std::string(s) + std::to_string(n);}
+inline String operator+(const String& s, const char* tail) {return std::string(s) + tail;}
+inline String operator+(const char* head, const String& s) {return head + std::string(s);}
 inline void delay(unsigned) {}
 """,
     "ArduinoJson.h": r"""
@@ -195,7 +206,7 @@ int main() {
 }
 """
 
-def test_outbox_storage():
+def run_host_test(sources, test_source, extra_stubs=None):
     library = PROJECT / ".pio/libdeps/esp32dev/ArduinoJson/src"
     if not library.is_dir():
         raise RuntimeError("Install PlatformIO project dependencies first.")
@@ -213,12 +224,12 @@ def test_outbox_storage():
         raise RuntimeError("Set CXX to a host C++17 compiler.")
     with tempfile.TemporaryDirectory() as folder:
         temp = Path(folder)
-        for name, content in {**STUBS, "test.cpp": TEST}.items():
+        for name, content in {**STUBS, **(extra_stubs or {}), "test.cpp": test_source}.items():
             dest = temp / name
             dest.parent.mkdir(exist_ok=True)
             dest.write_text(content, encoding="utf-8")
         includes = [temp, PROJECT / "include", library]
-        sources = [str(PROJECT / "src" / (name + ".cpp")) for name in ("storage", "outbox", "config")]
+        sources = [str(PROJECT / "src" / (name + ".cpp")) for name in sources]
         if Path(compiler).stem.lower() == "cl":
             command = [compiler, "/nologo", "/utf-8", "/EHsc", "/std:c++17",
                        *("/I" + str(i) for i in includes), *sources, "test.cpp", "/Fe:test.exe"]
@@ -231,6 +242,10 @@ def test_outbox_storage():
             command = [compiler, "-std=c++17", *("-I" + str(i) for i in includes), *sources, "test.cpp", "-o", "test.exe"]
         subprocess.run(command, cwd=temp, check=True)
         subprocess.run([str(temp / "test.exe")], cwd=temp, check=True)
+
+
+def test_outbox_storage():
+    run_host_test(("storage", "outbox", "config"), TEST)
 
 
 if __name__ == "__main__":

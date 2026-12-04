@@ -39,9 +39,11 @@ void Device::rebootState() {
   _hw.allOff();
 }
 
-void Device::save() {
+bool Device::save() {
   _cfg.flowSession = _flowSession;
-  if (!_cfg.save(_fs, _statePath.c_str())) LOG_E("cfg: не сохранить %s", _statePath.c_str());
+  if (_cfg.save(_fs, _statePath.c_str())) return true;
+  LOG_E("cfg: не сохранить %s", _statePath.c_str());
+  return false;
 }
 
 void Device::setFaults(uint8_t mask) {
@@ -112,24 +114,28 @@ bool Device::autoExtend(uint8_t i, uint8_t confirm) {
     _loCnt[i] = _hiCnt[i] = 0;
     return false;
   }
-  if (val < _low[i]) {
+  // _low and _high store the wet and dry endpoints, in either ADC polarity.
+  const bool reverse = _low[i] > _high[i];
+  int& lower = reverse ? _high[i] : _low[i];
+  int& upper = reverse ? _low[i] : _high[i];
+  if (val < lower) {
     if (_loCnt[i] == 0 || val > _loCand[i]) _loCand[i] = val;
     if (_loCnt[i] < 255) _loCnt[i]++;
     if (_loCnt[i] >= confirm) {
       int nl = _loCand[i] - _cfg.deltaCalib;
-      _low[i] = nl < 0 ? 0 : nl;
+      lower = nl < 0 ? 0 : nl;
       _loCnt[i] = 0;
       changed = true;
     }
   } else {
     _loCnt[i] = 0;
   }
-  if (val > _high[i]) {
+  if (val > upper) {
     if (_hiCnt[i] == 0 || val < _hiCand[i]) _hiCand[i] = val;
     if (_hiCnt[i] < 255) _hiCnt[i]++;
     if (_hiCnt[i] >= confirm) {
       int nh = _hiCand[i] + _cfg.deltaCalib;
-      _high[i] = nh > 4095 ? 4095 : nh;
+      upper = nh > 4095 ? 4095 : nh;
       _hiCnt[i] = 0;
       changed = true;
     }
@@ -576,7 +582,11 @@ void Device::command(const String& cmd, uint32_t nowMs, uint32_t unix) {
 }
 
 // ---------------------------------------------------------------- мастера калибровки и поиска
-void Device::setWizard(JsonDocument& state) {
+void Device::setWizard(JsonDocument& state, JsonVariantConst request) {
+  // Every command needs an observable reply, even when the step and error repeat.
+  if (request.is<uint32_t>()) state["req"] = request.as<uint32_t>();
+  else state.remove("req");
+  state["seq"] = (_wizard["seq"] | uint32_t(0)) + 1;
   if (state.overflowed()) return;
   JsonObject obj = state.as<JsonObject>();
   for (auto it = obj.begin(); it != obj.end();) {
@@ -587,11 +597,31 @@ void Device::setWizard(JsonDocument& state) {
   _wizard = std::move(state);
 }
 
+void Device::finishCalibration(JsonDocument& state, int channel, int wet, int dry) {
+  state["ch"] = channel;
+  state["step"] = "done";
+  ChannelCfg& cfg = _cfg.channels[channel - 1];
+  const int previousWet = cfg.minVal, previousDry = cfg.maxVal;
+  cfg.minVal = wet;
+  cfg.maxVal = dry;
+  if (!save()) {
+    cfg.minVal = previousWet;
+    cfg.maxVal = previousDry;
+    state["ok"] = false;
+    state["err"] = "storage";
+    return;
+  }
+  setLowHigh(channel - 1, wet, dry);
+  state["ok"] = true;
+  state["min"] = wet;
+  state["max"] = dry;
+}
+
 void Device::wizard(const String& text) {
   JsonDocument cmd;
   JsonDocument st;
   if (deserializeJson(cmd, text) || !cmd["op"].is<const char*>()) {
-    st["op"] = "error"; st["err"] = "bad_json"; setWizard(st); return;
+    st["op"] = "error"; st["err"] = "bad_json"; setWizard(st, cmd["req"]); return;
   }
   String op = cmd["op"].as<String>();
   String step = cmd["step"] | "";
@@ -600,16 +630,21 @@ void Device::wizard(const String& text) {
   int wch = _wizard["ch"] | 0;
 
   if (op == "manual") {
-    int ch = (int)(cmd["ch"] | 0) - 1, lo = cmd["min"] | -1, hi = cmd["max"] | -1;
-    if (ch < 0 || ch >= NUM_CHANNELS || lo < 0 || lo > 4096 || hi < 0 || hi > 4096) {
-      st["op"] = "manual"; st["step"] = "done"; st["ok"] = false; st["err"] = "range"; setWizard(st); return;
-    }
-    setLowHigh(ch, lo, hi);
-    _cfg.channels[ch].minVal = lo;
-    _cfg.channels[ch].maxVal = hi;
-    save();
-    st["op"] = "manual"; st["ch"] = ch + 1; st["step"] = "done"; st["ok"] = true; st["min"] = lo; st["max"] = hi;
-    setWizard(st);
+    int ch = cmd["ch"] | 0, lo = cmd["min"] | -1, hi = cmd["max"] | -1;
+    st["op"] = "manual";
+    if (ch < 1 || ch > NUM_CHANNELS || lo < 0 || lo > 4096 || hi < 0 || hi > 4096 || lo == hi) {
+      if (ch >= 1 && ch <= NUM_CHANNELS) st["ch"] = ch;
+      st["step"] = "done"; st["ok"] = false; st["err"] = "range";
+    } else finishCalibration(st, ch, lo, hi);
+    setWizard(st, cmd["req"]);
+    return;
+  }
+  if ((step == "next" || step == "finish" || step == "cancel") &&
+      (op != wop || (op == "calib" && !cmd["ch"].isNull() && cmd["ch"] != wch) ||
+       (!cmd["from"].isNull() && cmd["from"] != wstep.c_str()))) {
+    st.set(_wizard);
+    st["err"] = "bad_step";
+    setWizard(st, cmd["req"]);
     return;
   }
   if (step == "cancel") {
@@ -620,7 +655,7 @@ void Device::wizard(const String& text) {
     st["op"] = wop.length() ? wop : op;
     if (wch) st["ch"] = wch;
     st["step"] = "done"; st["ok"] = false; st["err"] = "cancelled";
-    setWizard(st);
+    setWizard(st, cmd["req"]);
     return;
   }
   if (op == "calib") {
@@ -645,21 +680,17 @@ void Device::wizard(const String& text) {
         st["step"] = "finish"; st["dry"] = dry;
       } else st["err"] = "sensor";
     } else if (wop == "calib" && step == "finish" && wstep == "finish") {
-      int i = wch - 1;
       int wet = _wizard["wet"], dry = _wizard["dry"];
       if (abs(dry - wet) < CALIB_MIN_SPAN) {
         st["op"] = "calib"; st["ch"] = wch; st["step"] = "done"; st["ok"] = false; st["err"] = "span";
       } else {
-        setLowHigh(i, wet, dry);
-        _cfg.channels[i].minVal = _low[i];
-        _cfg.channels[i].maxVal = _high[i];
-        save();
-        st["op"] = "calib"; st["ch"] = wch; st["step"] = "done"; st["ok"] = true; st["min"] = _low[i]; st["max"] = _high[i];
+        st["op"] = "calib";
+        finishCalibration(st, wch, wet, dry);
       }
     } else {
       st.set(_wizard); st["err"] = "bad_step";
     }
-    setWizard(st);
+    setWizard(st, cmd["req"]);
     return;
   }
   if (op == "search") {
@@ -681,11 +712,11 @@ void Device::wizard(const String& text) {
     } else {
       st.set(_wizard); st["err"] = "bad_step";
     }
-    setWizard(st);
+    setWizard(st, cmd["req"]);
     return;
   }
   st["op"] = "error"; st["err"] = "unknown_op";
-  setWizard(st);
+  setWizard(st, cmd["req"]);
 }
 
 // ---------------------------------------------------------------- снимок DP и отчёт

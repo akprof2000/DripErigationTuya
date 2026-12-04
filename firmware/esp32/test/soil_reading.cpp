@@ -12,6 +12,10 @@ int main() {
   assert(percent(3300, 1015, 3240, 15) == 0);
   assert(percent(995, 1015, 3240, 15) == 100);
   assert(percent(2000, 2000, 2000, 0) == -1);
+  assert(percent(900, 930, 900, 15) == 25);
+  assert(percent(930, 930, 900, 15) == 75);
+  assert(percent(915, 930, 900, 15) == 50);
+  assert(percent(915, 900, 930, 15) == 50);
   assert(demand(-1, 60, 5) == Demand::Unavailable);
   assert(demand(0, 60, 5) == Demand::Open);
   assert(demand(55, 60, 5) == Demand::Hold);

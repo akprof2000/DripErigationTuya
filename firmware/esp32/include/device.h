@@ -65,7 +65,7 @@ class Device {
   String sysInfo(uint32_t unix, JsonObjectConst extra);
 
   void loadsOff();
-  void save();
+  bool save();
   bool clogged() const { return _fm.alert(); }
   const char* pumpState() const;
   float flowRate() const { return _flowRate; }
@@ -140,7 +140,8 @@ class Device {
   void controlValves(bool blocked, bool nightBlock, bool rainBlock, uint32_t nowMs, uint32_t unix);
   void flowSilenceMinute(uint32_t unix);
   void wizard(const String& text);
-  void setWizard(JsonDocument& state);
+  void setWizard(JsonDocument& state, JsonVariantConst request);
+  void finishCalibration(JsonDocument& state, int channel, int wet, int dry);
   void resetSettings();
   void rebootState();
 };

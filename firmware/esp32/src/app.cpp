@@ -1,5 +1,6 @@
 // app.cpp 🔁 Главный цикл контроллера — перенос mpy/lib/app.py
 #include "app.h"
+#include <esp_system.h>
 #include <esp_task_wdt.h>
 #include "dp.h"
 #include "log.h"
@@ -36,6 +37,7 @@ void App::setup() {
   _hw.begin();                                   // первым делом реле в «выключено»
   storageBegin();
   LOG_I("Drip Irrigation %s запущен, SD: %s", FW_VERSION, sdPresent() ? "есть" : "нет");
+  LOG_I("boot reset_reason=%d", (int)esp_reset_reason());
   _clock.begin();
   _wifi.begin();
 
@@ -337,6 +339,19 @@ void App::tickSerial() {
                     valves, _hw.pumpOn(), _hw.fillOn(), _hw.drainOn(), digitalRead(pins::PUMP),
                     digitalRead(pins::FILL), digitalRead(pins::DRAIN));
     }
+#if LOG_LEVEL >= LOG_LEVEL_INFO
+    else if (cmd == "adc") {
+      // Sample the same mux/ADC path as calibration, without changing bounds or valve decisions.
+      Serial.printf("adc uptime_ms=%lu heap=%u min_heap=%u max_block=%u sd=%d reset_reason=%d\n",
+                    (unsigned long)millis(), (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(),
+                    (unsigned)ESP.getMaxAllocHeap(), sdPresent(), (int)esp_reset_reason());
+      for (uint8_t i = 0; i < NUM_CHANNELS; ++i) {
+        const auto& channel = _cfg.channels[i];
+        Serial.printf("adc ch=%u raw=%d wet=%d dry=%d\n", (unsigned)(i + 1), _hw.adc(i),
+                      channel.minVal, channel.maxVal);
+      }
+    }
+#endif
     else if (cmd == "flow") {
       uint32_t ago = _hw.msSinceLastPulse();
       const auto pulses = _hw.totalPulses();
