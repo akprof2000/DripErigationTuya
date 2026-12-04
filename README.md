@@ -73,7 +73,7 @@ python tools/deploy.py --port COM8 --monitor           # консоль
 подключитесь, выберите свою сеть 2,4 ГГц, затем в Smart Life «Добавить устройство»
 → сканировать QR со страницы портала. Подробнее — [docs/firmware.md](docs/firmware.md).
 
-В [релизе v1.4.0](https://github.com/akprof2000/DripErigationTuya/releases/tag/v1.4.0) доступны штатная прошивка ESP32 1.1.18 без фоновых логов по USB, панель Smart Life 1.0.27 и архив функции для Алисы. Контрольные суммы приведены в `SHA256SUMS.txt`.
+Штатная прошивка ESP32 с исправлениями калибровки и отключёнными фоновыми логами по USB доступна в [релизе прошивки 1.1.19](https://github.com/akprof2000/DripErigationTuya/releases/tag/v1.1.19). Панель Smart Life 1.0.27 и архив функции для Алисы доступны в [комплекте v1.4.0](https://github.com/akprof2000/DripErigationTuya/releases/tag/v1.4.0).
 
 Хотите повторить проект у себя с нуля (свой продукт Tuya, своя лицензия,
 панель, пуши, OTA, Алиса) — пошаговая инструкция со всеми нажатиями в консоли:
