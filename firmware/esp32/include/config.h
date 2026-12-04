@@ -52,4 +52,6 @@ struct Config {
 
   bool load(fs::FS& fs, const char* path);   // false → остались значения по умолчанию
   bool save(fs::FS& fs, const char* path) const;
+ private:
+  bool _canSave = true;  // не затирать непрочитанный существующий файл временными умолчаниями
 };

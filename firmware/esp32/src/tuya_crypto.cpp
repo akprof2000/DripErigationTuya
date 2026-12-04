@@ -145,9 +145,9 @@ String base64Encode(const uint8_t* data, size_t len) {
   return s;
 }
 
-size_t base64Decode(const String& s, uint8_t* out, size_t outMax) {
+size_t base64Decode(const char* s, size_t len, uint8_t* out, size_t outMax) {
   size_t olen = 0;
-  if (mbedtls_base64_decode(out, outMax, &olen, (const uint8_t*)s.c_str(), s.length()) != 0) return 0;
+  if (mbedtls_base64_decode(out, outMax, &olen, (const uint8_t*)s, len) != 0) return 0;
   return olen;
 }
 

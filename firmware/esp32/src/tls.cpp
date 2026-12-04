@@ -8,6 +8,7 @@
 #include "tls.h"
 
 #include <time.h>
+#include <esp_heap_caps.h>
 
 #include "log.h"
 
@@ -98,15 +99,22 @@ MrY=
 
 bool tlsTimeValid() { return time(nullptr) >= TIME_VALID_FROM; }
 
+bool tlsHeapAvailable(size_t freeBytes, size_t largestBlock) {
+  constexpr unsigned caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+  return heap_caps_get_free_size(caps) >= freeBytes && heap_caps_get_largest_free_block(caps) >= largestBlock;
+}
+
 void tlsConfigure(WiFiClientSecure& client) {
   if (tlsTimeValid()) {
     client.setCACert(ROOT_CA);
     return;
   }
+#if LOG_LEVEL >= LOG_LEVEL_WARN
   static bool warned = false;
   if (!warned) {
     warned = true;
     LOG_W("tls: часы ещё не идут — TLS без проверки сертификата до первой синхронизации");
   }
+#endif
   client.setInsecure();
 }

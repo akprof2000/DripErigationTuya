@@ -7,6 +7,7 @@
 // WiFiClientSecure::read() не блокирует: возвращает -1, если в TLS-буфере пусто. Поэтому все
 // чтения идут через readSome() с опросом available() до истечения таймаута.
 #include "http.h"
+#include "http_body.h"
 
 #include "log.h"
 #include "tls.h"
@@ -61,6 +62,7 @@ bool httpOpen(const char* method, const String& url, const uint8_t* body, size_t
   bool tls;
   resp.status = 0;
   resp.length = -1;
+  resp.chunked = false;
   if (!parseUrl(url, host, port, path, tls)) {
     LOG_E("http: плохой URL");
     return false;
@@ -74,16 +76,21 @@ bool httpOpen(const char* method, const String& url, const uint8_t* body, size_t
   tlsConfigure(c);   // проверка сертификата по корневым CA Tuya (tls.cpp)
   c.setHandshakeTimeout(timeoutMs / 1000 > 0 ? timeoutMs / 1000 : 1);
   if (!c.connect(host.c_str(), port, (int32_t)timeoutMs)) {
+#if LOG_LEVEL >= LOG_LEVEL_WARN
     char eb[96] = "";
     int ec = c.lastError(eb, sizeof(eb));   // -1 обычно DNS/TCP, иначе код mbedtls рукопожатия
     LOG_W("http: нет соединения с %s:%u (%d %s)", host.c_str(), port, ec, eb);
+#endif
     return false;
   }
   c.setTimeout(timeoutMs / 1000 > 0 ? timeoutMs / 1000 : 1);
 
   // Заголовки запроса — ровно как в compat.http_open: HTTP/1.1, Connection: close, identity
   String req;
-  req.reserve(256 + path.length());
+  if (!req.reserve(256 + path.length() + host.length() + (contentType ? strlen(contentType) : 0))) {
+    c.stop();
+    return false;
+  }
   req += method;
   req += ' ';
   req += path;
@@ -130,27 +137,23 @@ bool httpOpen(const char* method, const String& url, const uint8_t* body, size_t
     }
     if (ch == '\r') continue;
     if (ch != '\n') {
-      line += (char)ch;
+      if (!line.concat((char)ch)) { c.stop(); return false; }
       continue;
     }
     if (line.length() == 0) break;   // пустая строка — конец заголовков
     if (first) {                       // "HTTP/1.1 200 OK"
       first = false;
       int sp = line.indexOf(' ');
-      resp.status = sp < 0 ? 0 : line.substring(sp + 1).toInt();
+      resp.status = sp < 0 ? 0 : atoi(line.c_str() + sp + 1);
     } else {
       int colon = line.indexOf(':');
       if (colon > 0) {
-        String name = line.substring(0, colon);
-        name.trim();
-        name.toLowerCase();
-        String v = line.substring(colon + 1);
-        v.trim();
-        if (name == "content-length") {
-          resp.length = v.toInt();
-        } else if (name == "transfer-encoding") {
-          v.toLowerCase();
-          resp.chunked = v.indexOf("chunked") >= 0;
+        const char* value = line.c_str() + colon + 1;
+        if (colon == 14 && !strncasecmp(line.c_str(), "content-length", colon)) {
+          resp.length = atol(value);
+        } else if (colon == 17 && !strncasecmp(line.c_str(), "transfer-encoding", colon)) {
+          line.toLowerCase();
+          resp.chunked = line.indexOf("chunked", colon + 1) >= 0;
         }
       }
     }
@@ -165,79 +168,21 @@ bool httpOpen(const char* method, const String& url, const uint8_t* body, size_t
   return true;
 }
 
-// Строка до \n (без \r\n); пустая строка — таймаут или закрытие
-static String readLine(WiFiClientSecure& c, uint32_t timeoutMs) {
-  String line;
-  uint8_t b;
-  while (line.length() < 512) {
-    if (readSome(c, &b, 1, timeoutMs) <= 0) break;
-    if (b == '\n') break;
-    if (b != '\r') line += (char)b;
-  }
-  return line;
-}
-
 bool httpPostJson(const String& url, const String& body, const char* contentType, JsonDocument& result,
                   String& err, uint32_t timeoutMs) {
+  // Arduino 2.x immediately dereferences new sslclient_context in the TLS constructor.
+  if (!tlsHeapAvailable(0, sizeof(sslclient_context))) { err = "нет памяти под TLS"; return false; }
   HttpResponse resp;
   if (!httpOpen("POST", url, (const uint8_t*)body.c_str(), body.length(), contentType, resp, timeoutMs)) {
     err = "нет связи";
     return false;
   }
-  // Тело целиком: Content-Length или до закрытия (ответы облака — сотни байт, предел 16 КБ)
-  const size_t limit = 16384;
-  const size_t want = resp.length >= 0 ? (size_t)resp.length : limit;
-  if (want > limit) {
-    err = "ответ слишком большой";
-    resp.client.stop();
-    return false;
-  }
   String data;
-  data.reserve(want > limit ? limit : want);
-  uint8_t buf[256];
-  if (resp.chunked) {   // Transfer-Encoding: chunked — размер(hex) CRLF данные CRLF … 0 CRLF CRLF
-    for (;;) {
-      String line = readLine(resp.client, timeoutMs);
-      line.trim();
-      int semi = line.indexOf(';');
-      if (semi >= 0) line = line.substring(0, semi);
-      long sz = strtol(line.c_str(), nullptr, 16);
-      if (line.length() == 0 || sz < 0) { err = "chunked: плохой размер"; resp.client.stop(); return false; }
-      if (sz == 0) break;
-      if (data.length() + sz > limit) { err = "ответ слишком большой"; resp.client.stop(); return false; }
-      long left = sz;
-      while (left > 0) {
-        size_t chunk = left > (long)sizeof(buf) ? sizeof(buf) : (size_t)left;
-        int r = readSome(resp.client, buf, chunk, timeoutMs);
-        if (r <= 0) { err = "chunked: тело оборвано"; resp.client.stop(); return false; }
-        data.concat((const char*)buf, r);
-        left -= r;
-      }
-      readLine(resp.client, timeoutMs);   // CRLF после блока
-    }
-    resp.client.stop();
-    if (resp.status != 200) { err = "HTTP " + String(resp.status) + ": " + data.substring(0, 80); return false; }
-    DeserializationError e = deserializeJson(result, data);
-    if (e) { err = String("не JSON (") + e.c_str() + "): " + data.substring(0, 120); return false; }
-    return true;
-  }
-  while (data.length() < want) {
-    size_t chunk = want - data.length();
-    if (chunk > sizeof(buf)) chunk = sizeof(buf);
-    int r = readSome(resp.client, buf, chunk, timeoutMs);
-    if (r < 0) break;   // закрыто
-    if (r == 0) {
-      err = "таймаут чтения тела";
-      resp.client.stop();
-      return false;
-    }
-    data.concat((const char*)buf, r);
-  }
+  const char* error = readHttpBody(resp.length, resp.chunked,
+      [&](uint8_t* buf, size_t len) { return readSome(resp.client, buf, len, timeoutMs); },
+      [&](const uint8_t* buf, size_t len) { return data.concat(buf, len); });
   resp.client.stop();
-  if (resp.length >= 0 && data.length() < want) {
-    err = "тело оборвано";
-    return false;
-  }
+  if (error) { err = error; return false; }
   if (resp.status != 200) {
     err = "HTTP " + String(resp.status) + ": " + data.substring(0, 80);
     return false;

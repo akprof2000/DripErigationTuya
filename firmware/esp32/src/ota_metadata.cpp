@@ -21,15 +21,28 @@ void Ota::onConnected() {
   const uint32_t now = millis();
   _schedule.add(OtaJob::Version, now);
   _schedule.add(OtaJob::Silent, now);
+  _markerPending = !readMarker();
+  _markerRetryAt = now + 5000;
+}
+
+bool Ota::readMarker() {
   JsonDocument marker;
   const String saved = readFile(cfgFs(), APPLY);
-  if (saved.length() && !deserializeJson(marker, saved)) {
-    _applyVersion = marker["version"] | "";
-    _applyChannel = marker["type"] | 0;
-    if (_applyVersion.length()) {
-      if (!(marker["failureReported"] | false)) _schedule.add(OtaJob::Applied, now);
-    }
+  if (!saved.length()) {
+    if (!recoverFile(cfgFs(), APPLY)) return false;
+    size_t size = 0;
+    const auto status = fileStatus(cfgFs(), APPLY, &size);
+    return status == FileStatus::Missing || (status == FileStatus::Present && !size);
   }
+  auto error = deserializeJson(marker, saved);
+  if (error == DeserializationError::NoMemory) return false;
+  if (error) return true;  // preserve handling of legacy malformed markers
+  const char* version = marker["version"] | "";
+  _applyVersion = version;
+  if (_applyVersion != version) return false;
+  _applyChannel = marker["type"] | 0;
+  if (_applyVersion.length() && !(marker["failureReported"] | false)) _schedule.add(OtaJob::Applied, millis());
+  return true;
 }
 
 void Ota::release() {
@@ -38,6 +51,13 @@ void Ota::release() {
 }
 
 void Ota::tick(bool online, bool bootConfirmed) {
+  if (_markerPending) {
+    release();
+    if (!online || (int32_t)(millis() - _markerRetryAt) < 0) return;
+    _markerPending = !readMarker();
+    _markerRetryAt = millis() + 5000;
+    if (_markerPending) return;  // a previous rollback may have rejected this offer
+  }
   const bool verifying = _applyVersion == _version && !bootConfirmed;
   const OtaJob job = _schedule.next(millis(), !verifying, !verifying);
   if (!online || job == OtaJob::None) {
@@ -53,7 +73,7 @@ void Ota::tick(bool online, bool bootConfirmed) {
   if (request(job, err)) {
     _schedule.done(job);
   } else {
-    const unsigned retry = _schedule.failed(job, millis());
+    [[maybe_unused]] const unsigned retry = _schedule.failed(job, millis());
     LOG_W("ota: ATOP failed: %s; retry_s=%u heap=%u largest=%u",
           err.c_str(), retry, ESP.getFreeHeap(), ESP.getMaxAllocHeap());
     release();
@@ -91,9 +111,10 @@ bool Ota::request(OtaJob job, String& err) {
       rejected["version"] = _applyVersion;
       rejected["type"] = _applyChannel;
       rejected["failureReported"] = true;
-      String saved;
-      serializeJson(rejected, saved);
-      if (!writeFile(cfgFs(), APPLY, saved)) LOG_W("ota: could not persist rollback status");
+      if (!writeJsonFile(cfgFs(), APPLY, rejected)) {
+        err = "не удалось сохранить статус отката";
+        return false;
+      }
     }
     return true;
   }

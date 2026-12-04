@@ -1,6 +1,7 @@
 // Разбор значений DP, которые приходят в панель «сырыми» (как их шлёт устройство).
 import Strings, { activeLang } from '@/i18n';
 import strings from '@/i18n/strings';
+export { parseAdcRaw } from './adc';
 
 export const CHANNELS = [1, 2, 3, 4, 5, 6, 7, 8] as const;
 export type Ch = (typeof CHANNELS)[number];
@@ -16,17 +17,6 @@ export const fmt = (s: string, ...args: (string | number)[]) =>
 export const t = (key: string, ...args: (string | number)[]) =>
   // сначала свои строки панели: облачный словарь Tuya перекрывает новые ключи английскими
   fmt((strings as any)[activeLang()]?.[key] ?? Strings.getLang(key as never), ...args);
-
-/** raw-DP в панели — hex-строка. adc_raw: 8 × (тек, мин, макс), uint16 big-endian. */
-export function parseAdcRaw(hex: string | undefined) {
-  const out: { cur: number; min: number; max: number }[] = [];
-  if (!hex || hex.length < 8 * 12) return out;
-  for (let i = 0; i < 8; i++) {
-    const at = (k: number) => parseInt(hex.substr((i * 3 + k) * 4, 4), 16);
-    out.push({ cur: at(0), min: at(1), max: at(2) });
-  }
-  return out;
-}
 
 /** fault-DP — битовая маска по labels из spec: 0 rtc, 1 sd, 2 valves, 3 filter_clog. */
 export const FAULT_BITS = ['rtc', 'sd', 'valves', 'filter_clog'] as const;

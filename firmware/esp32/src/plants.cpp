@@ -2,6 +2,7 @@
 #include "plants.h"
 #include "log.h"
 #include "storage.h"
+#include <new>
 
 // 🌱 стандартная таблица: влажность почвы по датчику, ниже которой пора поливать
 static const struct { const char* name; uint8_t border; } DEFAULTS[] = {
@@ -26,73 +27,215 @@ static const struct { const char* name; uint8_t border; } DEFAULTS[] = {
 // удалённые пользователем не возвращаются (добавляется только хвост после прошлой версии)
 static const uint8_t DEFAULTS_VER = 3;
 static const size_t DEFAULTS_BY_VER[] = {0, 25, 30, 53};   // сколько строк DEFAULTS было в версии N
+static constexpr size_t DEFAULTS_COUNT = sizeof(DEFAULTS) / sizeof(DEFAULTS[0]);
+static constexpr char VERSION_PREFIX[] = "; defaults=";
 
 void Plants::begin(fs::FS& fs) {
   _fs = &fs;
-  String text = readFile(fs, PATH);
-  parse(text);
-  const bool hasCatalog = !_items.empty() || _ver > 0;  // сохранённый пустой справочник тоже обновляем
-  if (hasCatalog && _ver < DEFAULTS_VER) {
-    size_t from = DEFAULTS_BY_VER[_ver < 1 ? 1 : _ver];
-    for (size_t i = from; i < sizeof(DEFAULTS) / sizeof(DEFAULTS[0]); i++)
-      if (border(DEFAULTS[i].name) < 0) _items.push_back({DEFAULTS[i].name, DEFAULTS[i].border});
-    _ver = DEFAULTS_VER;
-    if (save()) LOG_I("plants: справочник дополнен до версии %u", DEFAULTS_VER);
-  }
-  if (!hasCatalog) {
-    loadDefaults();
-    if (save()) LOG_I("plants: создан %s (%u растений)", PATH, (unsigned)_items.size());
-  } else {
-    LOG_I("plants: %u растений из %s", (unsigned)_items.size(), PATH);
-  }
+  shrinkItems(0);
+  _ver = 0;
+  _writable = false;
   _pageNo = 0;
+  if (!_page.reserve(PAGE_BYTES)) {
+    LOG_E("plants: нет памяти для страницы справочника");
+    return;
+  }
+  size_t bytes = 0;
+  const auto status = recoverFile(fs, PATH) ? fileStatus(fs, PATH, &bytes) : FileStatus::Error;
+  if (status == FileStatus::Present) {
+    File file = fs.open(PATH, FILE_READ);
+    _writable = file && !file.isDirectory() && parse(file, bytes);
+  } else {
+    _writable = status == FileStatus::Missing;
+  }
+
+  if (_writable && (_count || _ver) && _ver < DEFAULTS_VER) {
+    const size_t count = _count;
+    const uint8_t version = _ver;
+    const size_t from = DEFAULTS_BY_VER[_ver == 0 ? 1 : _ver];
+    bool complete = true;
+    for (size_t i = from; complete && i < DEFAULTS_COUNT; i++) {
+      if (find(DEFAULTS[i].name) != _count) continue;
+      Item entry{};
+      strcpy(entry.name, DEFAULTS[i].name);
+      entry.border = DEFAULTS[i].border;
+      complete = append(entry);
+    }
+    _ver = DEFAULTS_VER;
+    if (complete && save()) {
+      LOG_I("plants: справочник дополнен до версии %u", DEFAULTS_VER);
+    } else {
+      shrinkItems(count);
+      _ver = version;
+    }
+  } else if (_writable && !_count && !_ver) {
+    // Не перезаписываем непустой файл без распознанного справочника.
+    _writable = bytes == 0 && reserveItems(DEFAULTS_COUNT);
+    if (_writable) {
+      loadDefaults();
+      if (save()) LOG_I("plants: создан %s (%u растений)", PATH, (unsigned)_count);
+    }
+  }
+  if (!_writable) LOG_E("plants: не загружен полный справочник %s", PATH);
   buildPage();
 }
 
-void Plants::loadDefaults() {
-  _items.clear();
-  _ver = DEFAULTS_VER;
-  for (auto& d : DEFAULTS) _items.push_back({d.name, d.border});
+bool Plants::reserveItems(size_t count) {
+  const size_t required = (count + BLOCK_ITEMS - 1) / BLOCK_ITEMS;
+  if (required > _blockCapacity) {
+    size_t capacity = _blockCapacity ? _blockCapacity * 2 : 4;
+    if (capacity < required) capacity = required;
+    std::unique_ptr<std::unique_ptr<Item[]>[]> blocks(new (std::nothrow) std::unique_ptr<Item[]>[capacity]);
+    if (!blocks) return false;
+    for (size_t i = 0; i < _blocksUsed; i++) blocks[i] = std::move(_blocks[i]);
+    _blocks = std::move(blocks);
+    _blockCapacity = capacity;
+  }
+  while (_blocksUsed < required) {
+    _blocks[_blocksUsed].reset(new (std::nothrow) Item[BLOCK_ITEMS]);
+    if (!_blocks[_blocksUsed]) return false;
+    ++_blocksUsed;
+  }
+  return true;
 }
 
-void Plants::parse(const String& text) {
-  _items.clear();
-  _ver = 0;   // непустой файл без отметки обновляется с первой версии
-  int start = 0;
-  while (start < (int)text.length()) {
-    int end = text.indexOf('\n', start);
-    if (end < 0) end = text.length();
-    String line = text.substring(start, end);
-    start = end + 1;
-    line.trim();
-    if (line.startsWith("; defaults=")) { _ver = line.substring(11).toInt(); continue; }
-    if (!line.length() || line[0] == ';' || line[0] == '#' || line[0] == '[') continue;
-    int eq = line.indexOf('=');
-    if (eq <= 0) continue;
-    String name = clean(line.substring(0, eq));
-    int b = line.substring(eq + 1).toInt();
-    if (name.length() && b >= 0 && b <= 100 && border(name) < 0) _items.push_back({name, (uint8_t)b});
+bool Plants::append(const Item& entry) {
+  if (!reserveItems(_count + 1)) return false;
+  item(_count++) = entry;
+  return true;
+}
+
+void Plants::shrinkItems(size_t count) {
+  _count = count;
+  const size_t required = (count + BLOCK_ITEMS - 1) / BLOCK_ITEMS;
+  while (_blocksUsed > required) _blocks[--_blocksUsed].reset();
+  if (!count) {
+    _blocks.reset();
+    _blockCapacity = 0;
   }
 }
 
-bool Plants::save() {
-  if (!_fs) return false;
-  String out = "; Справочник растений: имя=порог влажности почвы, %\n"
-               "; ниже порога (минус delta_hum) грядка поливается\n"
-               "; defaults=" + String(_ver) + "\n[plants]\n";
-  for (auto& it : _items) out += it.name + "=" + it.border + "\n";
-  bool ok = writeFile(*_fs, PATH, out);
+void Plants::loadDefaults() {
+  shrinkItems(DEFAULTS_COUNT);
+  _ver = DEFAULTS_VER;
+  for (size_t i = 0; i < DEFAULTS_COUNT; i++) {
+    strcpy(item(i).name, DEFAULTS[i].name);
+    item(i).border = DEFAULTS[i].border;
+  }
+}
+
+bool Plants::parse(File& file, size_t bytes) {
+  uint8_t block[128];
+  char line[256];
+  String prefix;
+  size_t length = 0;
+  bool ignoreTail = false;
+  const auto finishLine = [&]() {
+    line[length] = '\0';
+    if (!prefix.length()) return parseLine(line);
+    if (!prefix.concat(line, length)) return false;
+    const bool ok = parseLine(prefix.c_str());
+    prefix = static_cast<const char*>(nullptr);
+    return ok;
+  };
+  file.setBufferSize(sizeof(block));
+  while (bytes) {
+    const size_t count = bytes < sizeof(block) ? bytes : sizeof(block);
+    if (file.read(block, count) != count) return false;
+    bytes -= count;
+    for (size_t i = 0; i < count; i++) {
+      if (block[i] == '\n') {
+        if (!finishLine()) return false;
+        length = 0;
+        ignoreTail = false;
+      } else {
+        if (!block[i]) return false;
+        if (ignoreTail || (!length && !prefix.length() && isspace(block[i]))) continue;
+        if (length == sizeof(line) - 1) {
+          if (!prefix.length() && (line[0] == '#' || line[0] == '[' ||
+              (line[0] == ';' && strncmp(line, VERSION_PREFIX, sizeof(VERSION_PREFIX) - 1) != 0))) {
+            ignoreTail = true;
+            continue;
+          }
+          // Для длинных значимых строк выделяем память по мере чтения.
+          line[length] = '\0';
+          if (!prefix.concat(line, length)) return false;
+          length = 0;
+        }
+        line[length++] = block[i];
+      }
+    }
+  }
+  return finishLine();
+}
+
+bool Plants::parseLine(const char* line) {
+  while (isspace(static_cast<unsigned char>(*line))) ++line;
+  if (strncmp(line, VERSION_PREFIX, sizeof(VERSION_PREFIX) - 1) == 0) {
+    const long version = strtol(line + sizeof(VERSION_PREFIX) - 1, nullptr, 10);
+    _ver = version < 0 ? 0 : version > UINT8_MAX ? UINT8_MAX : version;
+    return true;
+  }
+  if (!*line || *line == ';' || *line == '#' || *line == '[') return true;
+  const char* eq = strchr(line, '=');
+  if (!eq || eq == line) return true;
+  Item entry{};
+  cleanName(entry.name, line, eq - line);
+  const long value = strtol(eq + 1, nullptr, 10);
+  if (!*entry.name || value < 0 || value > 100 || find(entry.name) != _count) return true;
+  entry.border = value;
+  return append(entry);
+}
+
+bool Plants::save(bool defaults, size_t omit) {
+  if (!_writable) return false;
+  struct SaveContext {
+    const Plants& plants;
+    bool defaults;
+    size_t omit;
+  };
+  const SaveContext context{*this, defaults, omit};
+  const bool ok = writeFileWith(*_fs, PATH, [](File& file, const void* data) {
+    const auto& context = *static_cast<const SaveContext*>(data);
+    file.setBufferSize(128);
+    const auto write = [&](const char* data, size_t length) {
+      return file.write(reinterpret_cast<const uint8_t*>(data), length) == length;
+    };
+    static const char intro[] = "; Справочник растений: имя=порог влажности почвы, %\n"
+                                "; ниже порога (минус delta_hum) грядка поливается\n";
+    if (!write(intro, sizeof(intro) - 1)) return false;
+
+    char line[NAME_BYTES + 6];
+    const unsigned version = context.defaults ? DEFAULTS_VER : context.plants._ver;
+    const int header = snprintf(line, sizeof(line), "; defaults=%u\n[plants]\n", version);
+    if (!write(line, header)) return false;
+    const size_t count = context.defaults ? DEFAULTS_COUNT : context.plants._count;
+    for (size_t i = 0; i < count; i++) {
+      if (i == context.omit) continue;
+      const char* name = context.defaults ? DEFAULTS[i].name : context.plants.item(i).name;
+      const unsigned value = context.defaults ? DEFAULTS[i].border : context.plants.item(i).border;
+      const int length = snprintf(line, sizeof(line), "%s=%u\n", name, value);
+      if (!write(line, length)) return false;
+    }
+    return true;
+  }, &context);
   if (!ok) LOG_E("plants: не записать %s", PATH);
   return ok;
 }
 
-String Plants::clean(const String& name) {
-  String s = name;
-  s.replace(";", " ");
-  s.replace("=", " ");
-  s.replace("|", " ");
-  s.trim();
-  return s.substring(0, 32);
+void Plants::cleanName(char (&out)[NAME_BYTES + 1], const char* name, size_t length) {
+  const auto separator = [](char ch) { return ch == ';' || ch == '=' || ch == '|'; };
+  const auto trim = [&](char ch) { return separator(ch) || isspace(static_cast<unsigned char>(ch)); };
+  while (length && trim(*name)) { ++name; --length; }
+  while (length && trim(name[length - 1])) --length;
+  if (length > NAME_BYTES) {
+    length = NAME_BYTES;
+    // Обрезаем по границе символа UTF-8.
+    while (length && (static_cast<unsigned char>(name[length]) & 0xC0) == 0x80) --length;
+  }
+  for (size_t i = 0; i < length; i++)
+    out[i] = separator(name[i]) || name[i] == '\n' || name[i] == '\r' ? ' ' : name[i];
+  out[length] = '\0';
 }
 
 // Arduino String::equalsIgnoreCase сравнивает побайтно. При обновлении справочника
@@ -107,11 +250,9 @@ static unsigned nextNameLetter(const uint8_t*& p) {
   return (ch >= 'A' && ch <= 'Z') ? ch + ('a' - 'A') : ch;
 }
 
-static bool sameName(const String& left, const String& right) {
-  if (left.length() != right.length()) return false;
-  if (left.length() == 0) return true;
-  auto a = reinterpret_cast<const uint8_t*>(left.c_str());
-  auto b = reinterpret_cast<const uint8_t*>(right.c_str());
+static bool sameName(const char* left, const char* right) {
+  auto a = reinterpret_cast<const uint8_t*>(left);
+  auto b = reinterpret_cast<const uint8_t*>(right);
   while (*a && *b) {
     if (nextNameLetter(a) != nextNameLetter(b)) return false;
   }
@@ -119,60 +260,103 @@ static bool sameName(const String& left, const String& right) {
 }
 
 int Plants::border(const String& name) const {
-  for (auto& it : _items)
-    if (sameName(it.name, name)) return it.border;
-  return -1;
+  if (!name.length()) return -1;
+  const size_t index = find(name.c_str());
+  return index < _count ? item(index).border : -1;
+}
+
+size_t Plants::find(const char* name) const {
+  size_t i = 0;
+  while (i < _count && !sameName(item(i).name, name)) ++i;
+  return i;
 }
 
 // 📄 страница: «номер/всего|Имя=60;Имя=65», не длиннее PAGE_BYTES
-void Plants::buildPage() {
-  std::vector<String> pages;
-  String cur;
-  for (auto& it : _items) {
-    String e = it.name + "=" + it.border;
-    if (cur.length() && cur.length() + 1 + e.length() > PAGE_BYTES - 8) {
-      pages.push_back(cur);
-      cur = "";
+bool Plants::buildPage() {
+  size_t payloadLimit = PAGE_BYTES - 8;
+  for (size_t upperBound = _count; upperBound >= 1000; upperBound /= 10) payloadLimit -= 2;
+  size_t page = 0;
+  size_t start = 0;
+  size_t length = 0;
+  size_t first = 0;
+  size_t last = _count;
+  for (size_t i = 0; i < _count; i++) {
+    const auto& entry = item(i);
+    const size_t entryLength = strlen(entry.name) + 1 + (entry.border == 100 ? 3 : entry.border >= 10 ? 2 : 1);
+    if (length && length + 1 + entryLength > payloadLimit) {
+      if (page == _pageNo) { first = start; last = i; }
+      ++page;
+      start = i;
+      length = 0;
     }
-    if (cur.length()) cur += ";";
-    cur += e;
+    length += (length ? 1 : 0) + entryLength;
   }
-  pages.push_back(cur);
-  if (_pageNo >= (int)pages.size()) _pageNo = pages.size() - 1;
-  _page = String(_pageNo) + "/" + pages.size() + "|" + pages[_pageNo];
+  if (_pageNo >= page) {
+    _pageNo = page;
+    first = start;
+  }
+
+  char out[PAGE_BYTES + 1];
+  size_t used = snprintf(out, sizeof(out), "%u/%u|", (unsigned)_pageNo, (unsigned)(page + 1));
+  for (size_t i = first; i < last; i++) {
+    const auto& entry = item(i);
+    used += snprintf(out + used, sizeof(out) - used, "%s%s=%u", i == first ? "" : ";",
+                     entry.name, (unsigned)entry.border);
+  }
+  if (!_page.reserve(PAGE_BYTES)) return false;
+  _page = out;
+  return true;
 }
 
 bool Plants::command(const String& cmd) {
-  int colon = cmd.indexOf(':');
-  String op = colon < 0 ? cmd : cmd.substring(0, colon);
-  String arg = colon < 0 ? "" : cmd.substring(colon + 1);
-  if (op == "list") {
-    _pageNo = arg.toInt();
-  } else if (op == "add") {
-    int eq = arg.indexOf('=');
-    if (eq <= 0) return false;
-    String name = clean(arg.substring(0, eq));
-    int b = arg.substring(eq + 1).toInt();
-    if (!name.length() || b < 0 || b > 100) return false;
-    bool found = false;
-    for (auto& it : _items)
-      if (sameName(it.name, name)) { it.border = b; found = true; }
-    if (!found) _items.push_back({name, (uint8_t)b});
-    save();
-    _pageNo = 0;
-  } else if (op == "del") {
-    String name = clean(arg);
-    for (size_t i = 0; i < _items.size(); i++)
-      if (sameName(_items[i].name, name)) { _items.erase(_items.begin() + i); break; }
-    save();
-    _pageNo = 0;
-  } else if (op == "reset") {
+  if (!cmd.length() || !_page.reserve(PAGE_BYTES)) return false;
+  const char* op = cmd.c_str();
+  const char* colon = strchr(op, ':');
+  const size_t opLength = colon ? colon - op : cmd.length();
+  const char* arg = colon ? colon + 1 : op + opLength;
+  const auto is = [&](const char* word) { return strlen(word) == opLength && strncmp(op, word, opLength) == 0; };
+  if (is("list")) {
+    const long requested = strtol(arg, nullptr, 10);
+    _pageNo = requested < 0 ? 0 : static_cast<size_t>(requested);
+    return buildPage();
+  }
+  if (!_writable) return false;
+
+  if (is("add")) {
+    const char* eq = strchr(arg, '=');
+    if (!eq || eq == arg) return false;
+    Item entry{};
+    cleanName(entry.name, arg, eq - arg);
+    const long value = strtol(eq + 1, nullptr, 10);
+    if (!*entry.name || value < 0 || value > 100) return false;
+    entry.border = value;
+    const size_t index = find(entry.name);
+    if (index == _count) {
+      if (!append(entry)) return false;
+      if (!save()) { shrinkItems(_count - 1); return false; }
+    } else {
+      const uint8_t previous = item(index).border;
+      item(index).border = entry.border;
+      if (!save()) { item(index).border = previous; return false; }
+    }
+  } else if (is("del")) {
+    char name[NAME_BYTES + 1];
+    cleanName(name, arg, strlen(arg));
+    const size_t index = find(name);
+    if (index < _count) {
+      if (!save(false, index)) return false;
+      for (size_t i = index + 1; i < _count; i++) item(i - 1) = item(i);
+      shrinkItems(_count - 1);
+    }
+  } else if (is("reset")) {
+    if (!reserveItems(DEFAULTS_COUNT) || !save(true)) {
+      shrinkItems(_count);
+      return false;
+    }
     loadDefaults();
-    save();
-    _pageNo = 0;
   } else {
     return false;
   }
-  buildPage();
-  return true;
+  _pageNo = 0;
+  return buildPage();
 }

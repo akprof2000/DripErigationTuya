@@ -9,12 +9,12 @@
 #define LOG_LEVEL_DEBUG 4
 
 #ifndef LOG_LEVEL
-#define LOG_LEVEL LOG_LEVEL_INFO
+#define LOG_LEVEL LOG_LEVEL_NONE
 #endif
 
+#if LOG_LEVEL >= LOG_LEVEL_ERROR
 void logPrintf(char level, const char* fmt, ...);
 
-#if LOG_LEVEL >= LOG_LEVEL_ERROR
 #define LOG_E(...) logPrintf('E', __VA_ARGS__)
 #else
 #define LOG_E(...) do {} while (0)

@@ -35,7 +35,7 @@ void Device::rebootState() {
   _silentMin = 0;
   _lastMinute = -1;
   _wizard.clear();
-  _wizard["op"] = "idle";
+  if (!_wizard["op"].set("idle")) _wizard.clear();
   _hw.allOff();
 }
 
@@ -70,24 +70,27 @@ void Device::event(const char* code, JsonObjectConst fields) {
   d["t"] = code;
   for (JsonPairConst kv : fields) d[kv.key()] = kv.value();
   String s;
-  serializeJson(d, s);
+  const size_t bytes = measureJson(d);
+  if (d.overflowed() || serializeJson(d, s) != bytes || s.length() != bytes) return;
   if (_evCount == MAX_EVENTS) {   // переполнение: теряем самое старое
     _evHead = (_evHead + 1) % MAX_EVENTS;
     _evCount--;
   }
-  _events[(_evHead + _evCount) % MAX_EVENTS] = s;
+  _events[(_evHead + _evCount) % MAX_EVENTS] = std::move(s);
   _evCount++;
 }
 
 void Device::eventSimple(const char* code) { event(code, JsonObjectConst()); }
 
-bool Device::popEvent(String& json) {
-  if (_evCount == 0) return false;
-  json = _events[_evHead];
+const String* Device::peekEvent() const {
+  return _evCount ? &_events[_evHead] : nullptr;
+}
+
+void Device::dropEvent() {
+  if (!_evCount) return;
   _events[_evHead] = String();
   _evHead = (_evHead + 1) % MAX_EVENTS;
   _evCount--;
-  return true;
 }
 
 // ---------------------------------------------------------------- датчики (sensors.cpp)
@@ -574,8 +577,14 @@ void Device::command(const String& cmd, uint32_t nowMs, uint32_t unix) {
 
 // ---------------------------------------------------------------- мастера калибровки и поиска
 void Device::setWizard(JsonDocument& state) {
-  _wizard.clear();
-  for (JsonPair kv : state.as<JsonObject>()) if (!kv.value().isNull()) _wizard[kv.key()] = kv.value();
+  if (state.overflowed()) return;
+  JsonObject obj = state.as<JsonObject>();
+  for (auto it = obj.begin(); it != obj.end();) {
+    auto member = it;
+    ++it;
+    if ((*member).value().isNull()) obj.remove(member);
+  }
+  _wizard = std::move(state);
 }
 
 void Device::wizard(const String& text) {
@@ -690,11 +699,12 @@ String Device::sysInfo(uint32_t unix, JsonObjectConst extra) {
   d["last_pulse"] = _lastPulseAt ? (int)(unix - _lastPulseAt) : -1;
   for (JsonPairConst kv : extra) d[kv.key()] = kv.value();
   String s;
-  serializeJson(d, s);
+  const size_t bytes = measureJson(d);
+  if (d.overflowed() || serializeJson(d, s) != bytes || s.length() != bytes) return String();
   return s;
 }
 
-void Device::snapshot(JsonObject out) {
+bool Device::snapshot(JsonObject out) {
   bool sampled = sampledAt() != 0;
   if (sampled) {
     dp::putBool(out, "rain", _rainNow);
@@ -724,17 +734,25 @@ void Device::snapshot(JsonObject out) {
   dp::putNumber(out, "pump_start_sec", _cfg.pumpStartSec);
   dp::putBool(out, "flow_monitor", _cfg.flowMonitor);
   dp::putBool(out, "autocal_no_delay", _cfg.autocalNoDelay);
-  String wz;
-  serializeJson(_wizard, wz);
-  dp::putString(out, "wizard_state", wz);
+  if (_wizard.isNull()) {
+    out["wizard_state"] = "{\"op\":\"idle\"}";
+  } else {
+    String wz;
+    const size_t wizardBytes = measureJson(_wizard);
+    if (serializeJson(_wizard, wz) != wizardBytes || wz.length() != wizardBytes) return false;
+    dp::putString(out, "wizard_state", wz);
+  }
   dp::putString(out, "alert", _alert);
-  dp::putString(out, "plants", _plants.page());
+  if (_plants.page().length()) dp::putString(out, "plants", _plants.page());
   uint8_t raw[NUM_CHANNELS * 6];
   for (uint8_t i = 0; i < NUM_CHANNELS; i++) {
     uint16_t v[3] = {(uint16_t)_curr[i], (uint16_t)_low[i], (uint16_t)_high[i]};
     for (int k = 0; k < 3; k++) { raw[i * 6 + k * 2] = v[k] >> 8; raw[i * 6 + k * 2 + 1] = v[k] & 0xFF; }
   }
-  if (sampled) dp::putRaw(out, "adc_raw", raw, sizeof(raw));
+  if (sampled) {
+    dp::putRaw(out, "adc_raw", raw, sizeof(raw));
+    if (out["adc_raw"].as<JsonString>().size() != ((sizeof(raw) + 2) / 3) * 4) return false;
+  }
   char code[24];
   for (uint8_t i = 0; i < NUM_CHANNELS; i++) {
     const ChannelCfg& c = _cfg.channels[i];
@@ -747,22 +765,27 @@ void Device::snapshot(JsonObject out) {
     snprintf(code, sizeof(code), "mode_%d", i + 1);     dp::putEnum(out, code, c.mode.c_str());
     snprintf(code, sizeof(code), "border_%d", i + 1);   dp::putNumber(out, code, c.border);
     snprintf(code, sizeof(code), "name_%d", i + 1);
-    dp::putString(out, code, c.name.length() ? c.name : String("Растение ") + (i + 1));
+    if (c.name.length()) {
+      dp::putString(out, code, c.name);
+    } else {
+      char fallback[32];
+      snprintf(fallback, sizeof(fallback), "Растение %d", i + 1);
+      out[code].set(fallback);
+    }
   }
+  return true;
 }
 
 bool Device::report(JsonObject changed, bool full) {
   JsonDocument snap;
   JsonObject s = snap.to<JsonObject>();
-  snapshot(s);
-  bool any = false;
+  if (!snapshot(s) || snap.overflowed()) return false;
   for (JsonPair kv : s) {
-    JsonVariant prev = _lastReport[kv.key()];
+    JsonVariantConst prev = reportedState()[kv.key()];
     if (full || prev.isNull() || prev != kv.value()) {
-      changed[kv.key()] = kv.value();
-      any = true;
+      if (!changed[kv.key()].set(kv.value())) return false;
     }
   }
-  _lastReport.set(snap);
-  return any;
+  _lastReport = std::move(snap);
+  return true;
 }

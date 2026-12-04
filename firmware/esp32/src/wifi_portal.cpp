@@ -4,6 +4,9 @@
 #include <DNSServer.h>
 #include <WebServer.h>
 #include <WiFi.h>
+#include <algorithm>
+#include <memory>
+#include <esp_wifi.h>
 #include <qrcode.h>
 #include <lwip/dns.h>
 #include "log.h"
@@ -37,34 +40,38 @@ select:focus,input:focus{outline:none;border-color:var(--b);background:#fff}
 <option value="">— выбрать из списка —</option>)HTML";
 static const char PAGE_TAIL[] PROGMEM = R"HTML(</select>
 <label for="s">Имя сети вручную, если её нет в списке</label>
-<input id="s" name="ssid" value="%CUR%" autocomplete="off" autocapitalize="none">
+<input id="s" name="ssid" value=")HTML";
+static const char PAGE_FORM[] PROGMEM = R"HTML(" autocomplete="off" autocapitalize="none">
 <label for="p">Пароль</label>
 <div class="row"><input id="p" name="pass" type="password" autocomplete="off">
 <button type="button" onclick="var p=document.getElementById('p');p.type=p.type=='password'?'text':'password';this.textContent=p.type=='password'?'показать':'скрыть'">показать</button></div>
 <button class="btn" type="submit">Сохранить и подключить</button>
 </form><a class="link" href="/?scan=1">Обновить список сетей</a>
 <p class="hint">Контроллер видит только сети 2,4 ГГц. После сохранения он перезагрузится и подключится к выбранной сети, а эта точка доступа исчезнет.</p>
-</div>%QR%</div></body></html>)HTML";
+</div>)HTML";
 static const char PAGE_QR[] PROGMEM = R"HTML(<div class="card" style="margin-top:16px;text-align:center">
 <h3 style="margin:0 0 4px;font-size:16px">Привязка к приложению Smart Life</h3>
 <p class="hint" style="margin:0 0 12px">Smart Life → «+» → сканировать код. Если устройство уже добавлено, ничего делать не нужно.</p>
-%SVG%<p class="hint" style="word-break:break-all;margin-top:10px">%URL%</p></div>)HTML";
+)HTML";
 static const char PAGE_SAVED[] PROGMEM = R"HTML(<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Сохранено</title>
 <style>body{margin:0;background:#eef3f8;font:16px/1.45 -apple-system,Segoe UI,Roboto,sans-serif;color:#1f2329}
 .wrap{max-width:420px;margin:0 auto;padding:60px 16px;text-align:center}.card{background:#fff;border-radius:16px;padding:32px 20px;box-shadow:0 4px 16px rgba(20,40,80,.08)}
 h2{margin:12px 0 6px}p{color:#8a9099;margin:0}</style></head><body><div class="wrap"><div class="card">
 <svg width="56" height="56" viewBox="0 0 48 48"><circle cx="24" cy="24" r="22" fill="#07c160"/><path d="M14 25l7 7 13-14" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/></svg>
-<h2>Сеть сохранена</h2><p>Контроллер перезагружается и подключается к сети <b>%SSID%</b>. Это окно можно закрыть.</p>
+<h2>Сеть сохранена</h2><p>Контроллер перезагружается и подключается к сети <b>)HTML";
+static const char PAGE_SAVED_END[] PROGMEM = R"HTML(</b>. Это окно можно закрыть.</p>
 </div></div></body></html>)HTML";
 
-static String htmlEsc(const String& s) {
-  String o;
-  for (char c : s) {
-    if (c == '&') o += "&amp;"; else if (c == '<') o += "&lt;"; else if (c == '>') o += "&gt;";
-    else if (c == '"') o += "&quot;"; else o += c;
+// Длинные страницы и QR уходят частями. Пустой HTTP chunk завершает ответ.
+static void sendEscaped(WebServer& srv, const char* s) {
+  while (s && *s) {
+    const size_t plain = strcspn(s, "&<>\"");
+    if (plain) { srv.sendContent(s, plain); s += plain; }
+    if (!*s) break;
+    const char c = *s++;
+    srv.sendContent_P(c == '&' ? "&amp;" : c == '<' ? "&lt;" : c == '>' ? "&gt;" : "&quot;");
   }
-  return o;
 }
 
 void WifiLink::begin() {
@@ -88,9 +95,7 @@ bool WifiLink::save(const String& ssid, const String& pass) {
   JsonDocument doc;
   doc["ssid"] = ssid;
   doc["pass"] = pass;
-  String out;
-  serializeJson(doc, out);
-  return writeFile(cfgFs(), CONF, out);
+  return writeJsonFile(cfgFs(), CONF, doc);
 }
 
 bool WifiLink::connect() {
@@ -138,46 +143,65 @@ bool WifiLink::tick() {
 }
 
 // ---------------- портал настройки
-String WifiLink::scanOptions() {
-  int n = WiFi.scanNetworks();
-  String opts;
-  for (int pass = 0; pass < n; pass++) {   // сильные первыми, без дублей
-    int best = -1;
-    for (int i = 0; i < n; i++) {
-      if (WiFi.SSID(i).isEmpty()) continue;
-      if (opts.indexOf("value=\"" + htmlEsc(WiFi.SSID(i)) + "\"") >= 0) continue;
-      if (best < 0 || WiFi.RSSI(i) > WiFi.RSSI(best)) best = i;
-    }
-    if (best < 0) break;
-    String s = htmlEsc(WiFi.SSID(best));
-    opts += "<option value=\"" + s + "\"" + (WiFi.SSID(best) == _ssid ? " selected" : "") + ">" + s +
-            " (" + String(WiFi.RSSI(best)) + " dBm)</option>";
+void WifiLink::scanOptions() {
+  _networkCount = 0;
+  // Arduino scanNetworks выделяет массив по числу всех найденных точек.
+  // У синхронного сканирования IDF ограничиваем выборку до запуска поиска.
+  std::unique_ptr<wifi_ap_record_t[]> records(new (std::nothrow) wifi_ap_record_t[MAX_NETWORKS]);
+  if (!records || !WiFi.enableSTA(true) || esp_wifi_scan_start(nullptr, true) != ESP_OK) return;
+  uint16_t count = MAX_NETWORKS;
+  if (esp_wifi_scan_get_ap_records(&count, records.get()) != ESP_OK) {
+    esp_wifi_clear_ap_list();
+    return;
   }
-  WiFi.scanDelete();
-  return opts;
+  std::sort(records.get(), records.get() + count,
+            [](const auto& a, const auto& b) { return a.rssi > b.rssi; });
+  for (size_t i = 0; i < count; ++i) {
+    const auto& ap = records[i];
+    if (!ap.ssid[0]) continue;
+    const char* ssid = (const char*)ap.ssid;
+    bool seen = false;
+    for (size_t n = 0; n < _networkCount; ++n)
+      if (strcmp(_networks[n].ssid, ssid) == 0) seen = true;
+    if (seen) continue;
+    auto& net = _networks[_networkCount++];
+    strlcpy(net.ssid, ssid, sizeof(net.ssid));
+    net.rssi = ap.rssi;
+  }
 }
 
 void WifiLink::sendPage() {
-  String html = FPSTR(PAGE_HEAD);
-  html += _opts;
-  String tail = FPSTR(PAGE_TAIL);
-  tail.replace("%CUR%", htmlEsc(_ssid));
-  String qr;
-  if (_qrUrl.length()) {
-    qr = FPSTR(PAGE_QR);
-    qr.replace("%SVG%", qrSvg());
-    qr.replace("%URL%", htmlEsc(_qrUrl));
+  _srv->setContentLength(CONTENT_LENGTH_UNKNOWN);
+  _srv->send(200, "text/html; charset=utf-8", "");
+  _srv->sendContent_P(PAGE_HEAD);
+  for (size_t i = 0; i < _networkCount; ++i) {
+    const auto& net = _networks[i];
+    _srv->sendContent_P("<option value=\"");
+    sendEscaped(*_srv, net.ssid);
+    _srv->sendContent_P(_ssid == net.ssid ? "\" selected>" : "\">");
+    sendEscaped(*_srv, net.ssid);
+    char suffix[32];
+    snprintf(suffix, sizeof(suffix), " (%d dBm)</option>", net.rssi);
+    _srv->sendContent_P(suffix);
   }
-  tail.replace("%QR%", qr);
-  html += tail;
-  _srv->send(200, "text/html; charset=utf-8", html);
+  _srv->sendContent_P(PAGE_TAIL);
+  sendEscaped(*_srv, _ssid.c_str());
+  _srv->sendContent_P(PAGE_FORM);
+  if (_qrUrl.length()) {
+    _srv->sendContent_P(PAGE_QR);
+    sendQrSvg();
+    _srv->sendContent_P("<p class=hint style='word-break:break-all;margin-top:10px'>");
+    sendEscaped(*_srv, _qrUrl.c_str());
+    _srv->sendContent_P("</p></div>");
+  }
+  _srv->sendContent_P("</div></body></html>");
 }
 
 void WifiLink::startPortal(bool keepWhileUp) {
   _keepWhileUp = keepWhileUp;
   if (portalActive()) return;
   // 🔍 сканируем до запуска точки доступа: сканирование в режиме AP+STA гасит маяки AP
-  _opts = scanOptions();
+  scanOptions();
   WiFi.mode(WIFI_AP_STA);
   delay(100);
   bool apOk = WiFi.softAP(_apName, AP_PASSWORD, 1, 0, 4);
@@ -185,23 +209,49 @@ void WifiLink::startPortal(bool keepWhileUp) {
   IPAddress ip = WiFi.softAPIP();
   LOG_I("wifi: портал %s (без пароля), адрес http://%s (AP %s)", _apName, ip.toString().c_str(),
         apOk ? "поднята" : "НЕ ПОДНЯЛАСЬ");
-  _dns = new DNSServer();
+  _dns = new (std::nothrow) DNSServer();
+  _srv = new (std::nothrow) WebServer(80);
+  if (!_dns || !_srv) {
+    delete _dns;
+    delete _srv;
+    _dns = nullptr;
+    _srv = nullptr;
+    WiFi.softAPdisconnect(true);
+    WiFi.mode(WIFI_STA);
+    _downSince = millis() ? millis() : 1;
+    return;
+  }
   _dns->start(53, "*", ip);
-  _srv = new WebServer(80);
   _srv->on("/", HTTP_GET, [this]() {
     LOG_I("wifi: %s ← GET /", _srv->client().remoteIP().toString().c_str());
-    if (_srv->hasArg("scan")) { _opts = scanOptions(); WiFi.softAP(_apName, AP_PASSWORD, 1, 0, 4); }
+    if (_srv->hasArg("scan")) { scanOptions(); WiFi.softAP(_apName, AP_PASSWORD, 1, 0, 4); }
     sendPage();
   });
   _srv->on("/", HTTP_POST, [this]() {
     String chosen = _srv->arg("ssid");
-    if (chosen.isEmpty()) chosen = _srv->arg("net");
+    if (chosen && chosen.isEmpty()) chosen = _srv->arg("net");
     LOG_I("wifi: %s ← POST / (%s)", _srv->client().remoteIP().toString().c_str(), chosen.c_str());
-    if (chosen.length()) {
-      save(chosen, _srv->arg("pass"));
-      String html = FPSTR(PAGE_SAVED);
-      html.replace("%SSID%", htmlEsc(chosen));
-      _srv->send(200, "text/html; charset=utf-8", html);
+    if (!chosen) {
+      _srv->send(503, "text/plain; charset=utf-8", "Не удалось прочитать имя сети.");
+    } else if (chosen.length()) {
+      const String pass = _srv->arg("pass");
+      if (!pass) {
+        _srv->send(503, "text/plain; charset=utf-8", "Не удалось прочитать пароль.");
+        return;
+      }
+      if (chosen.length() > 32 || pass.length() > 64) {
+        _srv->send(400, "text/plain; charset=utf-8", "Проверьте длину имени сети и пароля.");
+        return;
+      }
+      if (!save(chosen, pass)) {
+        _srv->send(503, "text/plain; charset=utf-8", "Не удалось сохранить сеть. Повторите попытку.");
+        return;
+      }
+      _srv->setContentLength(CONTENT_LENGTH_UNKNOWN);
+      _srv->send(200, "text/html; charset=utf-8", "");
+      _srv->sendContent_P(PAGE_SAVED);
+      sendEscaped(*_srv, chosen.c_str());
+      _srv->sendContent_P(PAGE_SAVED_END);
       _saved = true;
     } else {
       sendPage();
@@ -229,26 +279,32 @@ void WifiLink::stopPortal() {
 }
 
 // 🔳 QR-код ссылки привязки как inline-SVG (версия 6: до 134 байт, ссылка ~75)
-String WifiLink::qrSvg() const {
+void WifiLink::sendQrSvg() {
   QRCode qr;
   uint8_t buf[qrcode_getBufferSize(6)];
-  if (qrcode_initText(&qr, buf, 6, ECC_LOW, _qrUrl.c_str()) != 0) return "";
-  const int q = 4;   // тихая зона
-  String svg;
-  svg.reserve(6000);
-  svg += "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 " + String(qr.size + 2 * q) + " " +
-         String(qr.size + 2 * q) + "\" width=\"220\" height=\"220\" shape-rendering=\"crispEdges\"><rect width=\"100%\" height=\"100%\" fill=\"#fff\"/><path fill=\"#000\" d=\"";
+  if (qrcode_initText(&qr, buf, 6, ECC_LOW, _qrUrl.c_str()) != 0) return;
+  constexpr int q = 4;
+  char chunk[256];
+  int used = snprintf(chunk, sizeof(chunk),
+                      "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 %d %d' width='220' height='220' "
+                      "shape-rendering='crispEdges'><rect width='100%%' height='100%%' fill='#fff'/>"
+                      "<path fill='#000' d='", qr.size + 2 * q, qr.size + 2 * q);
   for (uint8_t y = 0; y < qr.size; y++) {
-    int runStart = -1;
-    for (uint8_t x = 0; x <= qr.size; x++) {   // объединяем соседние модули в одну полосу
+    int start = -1;
+    for (uint8_t x = 0; x <= qr.size; x++) {
       bool on = x < qr.size && qrcode_getModule(&qr, x, y);
-      if (on && runStart < 0) runStart = x;
-      if (!on && runStart >= 0) {
-        svg += "M" + String(runStart + q) + " " + String(y + q) + "h" + String(x - runStart) + "v1h-" + String(x - runStart) + "z";
-        runStart = -1;
+      if (on && start < 0) start = x;
+      if (!on && start >= 0) {
+        if (sizeof(chunk) - used < 32) {
+          _srv->sendContent(chunk, used);
+          used = 0;
+        }
+        used += snprintf(chunk + used, sizeof(chunk) - used, "M%d %dh%dv1h-%dz", start + q, y + q,
+                         x - start, x - start);
+        start = -1;
       }
     }
   }
-  svg += "\"/></svg>";
-  return svg;
+  _srv->sendContent(chunk, used);
+  _srv->sendContent_P("'/></svg>");
 }

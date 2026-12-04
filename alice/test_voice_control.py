@@ -140,6 +140,14 @@ class VoiceControlTest(unittest.TestCase):
         self.assertEqual(self.sent, [{"mode_all": "auto"}, {"mode_all": "off"}, {"mode_1": "greenhouse"},
                                      {"mode_group": {"mask": 254, "mode": "auto"}}, {"mode_all": "off"}])
 
+    def test_controller_only_home_catalog_preserves_dialog_group_commands(self):
+        self.store.row["state"]["group_modes"] = True
+        phrase = "включи автополив на всех грядках, кроме огурцов"
+        with patch.dict(os.environ, ALICE_HOME_CONTROLLER_ONLY="1"):
+            for _ in range(2):
+                self.assertIn("подтвердил", self.talk(phrase)["response"]["text"])
+        self.assertEqual(self.sent, [{"mode_group": {"mask": 254, "mode": "auto"}}])
+
     def test_group_rejection_is_final_even_after_firmware_changes(self):
         self.store.row["state"]["group_modes"] = True
         self.reject = "mode_group"

@@ -24,6 +24,7 @@ MAX_AVAILABILITY_EDGES = 128
 PUSH_BATCH = 8
 DEVICE_IDS = tuple(device["id"] for device in mapping.devices({}))
 CATALOG_VERSION = 3  # карточка status теперь сообщает положение клапанов
+CONTROLLER_CATALOG_VERSION = 4  # тот же датчик клапанов — единственная карточка
 MODES = {"auto", "off", "on", "greenhouse"}
 VALVES = {"init", "open_hum", "close_hum", "hyst", "forced_open", "forced_close"}
 BOOL_FIELDS = ("rain", "night", "drain", "run_on_rain", "run_on_night")
@@ -260,7 +261,17 @@ def ws_event(ctx, authorization, body):
     return get_store().update(OWNER, receive)
 
 
+def _catalog_version():
+    return CONTROLLER_CATALOG_VERSION if os.getenv("ALICE_HOME_CONTROLLER_ONLY") == "1" else CATALOG_VERSION
+
+
+def _published_ids(version):
+    return ("status",) if version == CONTROLLER_CATALOG_VERSION else DEVICE_IDS
+
+
 def devices():
+    if _catalog_version() == CONTROLLER_CATALOG_VERSION:
+        return [dict(mapping.controller_card("Капельный полив"), status_info={"reportable": True})]
     row = get_store().read(OWNER) or {}
     names = _card_names(row.get("state")) or row.get("discovery_names")
     if not names:
@@ -269,6 +280,7 @@ def devices():
 
 
 def query(requested):
+    published = _published_ids(_catalog_version())
     try:
         state = snapshot()["state"]
     except Exception:
@@ -276,7 +288,7 @@ def query(requested):
     result = []
     for item in requested:
         device = item["id"]
-        if device not in DEVICE_IDS:
+        if device not in published:
             result.append({"id": device, "error_code": "DEVICE_NOT_FOUND"})
         elif state is None:
             result.append({"id": device, "error_code": "DEVICE_UNREACHABLE"})
@@ -297,6 +309,10 @@ def _log_failure(phase, error):
 
 
 def action(rid, requested, deadline):
+    if _catalog_version() == CONTROLLER_CATALOG_VERSION:
+        # Единственная доступная карточка — датчик без управляющих функций.
+        return [{"id": d["id"], "action_result": _result("INVALID_ACTION" if d["id"] == "status" else "DEVICE_NOT_FOUND")}
+                for d in requested]
     return _action(rid, requested, deadline, os.environ.get("ALICE_DIRECT_CONTROL") == "1")
 
 
@@ -487,12 +503,18 @@ def _device_delta(previous, current):
 def _push_one(store, callback):
     now = time.time()
     ticket = uuid.uuid4().hex
+    version = _catalog_version()
 
     def claim(row):
         if not row or row.get("seen_at") is None:
             return row, None
         _queue_availability(row, now)
-        if row.get("push_until", 0) > now:
+        sent = row.get("discovery_sent", {})
+        same_skill = sent.get("skill_id") == os.getenv("YANDEX_SKILL_ID")
+        same_catalog = same_skill and sent.get("catalog_version") == version
+        if row.get("push_until", 0) > now or row.get("discovery_switch_pending"):
+            return row, None
+        if CONTROLLER_CATALOG_VERSION in (version, sent.get("catalog_version")) and not same_catalog:
             return row, None
         previous = row.get("pushed", {})
         edges = row["availability_edges"]
@@ -506,13 +528,11 @@ def _push_one(store, callback):
         state = _current_state(row, now) if online and len(edges) <= 1 and fresh(row, now) else None
         current = {}
         delta = []
-        sent = row.get("discovery_sent", {})
-        same_skill = sent.get("skill_id") == os.getenv("YANDEX_SKILL_ID")
         rain_discovered = same_skill and sent.get("catalog_version", 0) >= 2
-        for device in DEVICE_IDS:
+        for device in _published_ids(version):
             if device == "rain_sensor" and not rain_discovered:
                 continue
-            if device == "status" and not (same_skill and sent.get("catalog_version") == CATALOG_VERSION):
+            if device == "status" and not same_catalog:
                 # Пока Яндекс знает старый каталог, его сценарии трактуют open как дождь.
                 if device in previous:
                     current[device] = previous[device]
@@ -523,8 +543,7 @@ def _push_one(store, callback):
             else:
                 current[device] = dict(id=device, status="online" if online else "offline", **values)
             prior = previous.get(device, {})
-            if (device == "status" and sent.get("catalog_version") == CATALOG_VERSION
-                    and any(p["state"]["instance"] != "open" for p in prior.get("properties", []))):
+            if (device == "status" and any(p["state"]["instance"] != "open" for p in prior.get("properties", []))):
                 # Инициализируем исправленную карточку даже при том же положении контакта.
                 prior = {}
             changed = _device_delta(prior, current[device])
@@ -582,19 +601,26 @@ def push_discovery(callback, skill_id, timer_event):
     store = get_store()
     ticket = uuid.uuid4().hex
     now = time.time()
+    version = _catalog_version()
 
     def claim(row):
-        if not row:
+        if not row or row.get("discovery_until", 0) > now:
             return row, None
-        _remember_names(row, row.get("state"))
-        names = row.get("discovery_names")
-        if not names or row.get("discovery_until", 0) > now:
-            return row, None
-        revision = row["discovery_revision"]
+        notice = {"skill_id": skill_id, "catalog_version": version}
+        if version == CATALOG_VERSION:
+            _remember_names(row, row.get("state"))
+            if not row.get("discovery_names"):
+                return row, None
+            notice.update(names=row["discovery_names"], revision=row["discovery_revision"])
         sent = row.get("discovery_sent", {})
-        notice = {"skill_id": skill_id, "revision": revision, "names": names, "catalog_version": CATALOG_VERSION}
-        if all(sent.get(key) == value for key, value in notice.items()):
+        if not row.get("discovery_switch_pending") and all(sent.get(key) == value for key, value in notice.items()):
             return row, None
+        if CONTROLLER_CATALOG_VERSION in (version, sent.get("catalog_version")):
+            if row.get("push_until", 0) > now:
+                return row, None
+            # Яндекс мог принять discovery, даже если ответ до нас не дошёл.
+            # До подтверждения текущего каталога сохраняем очередь доступности.
+            row["discovery_switch_pending"] = True
         row.update(discovery_owner=ticket, discovery_until=now + 30)
         return row, notice
 
@@ -611,6 +637,10 @@ def push_discovery(callback, skill_id, timer_event):
                 del row["discovery_owner"], row["discovery_until"]
                 if accepted_at is not None:
                     row["discovery_sent"] = dict(notice, accepted_at=accepted_at, **timer_event)
+                    if row.pop("discovery_switch_pending", False):
+                        row.pop("pushed", None)
+                        row.pop("push_owner", None)
+                        row.pop("push_until", None)
             return row, None
         store.update(OWNER, finish)
     return True

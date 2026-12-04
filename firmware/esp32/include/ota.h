@@ -41,12 +41,16 @@ class Ota {
   String _attemptedVersion;   // coalesce repeat offers for a failed or rolled-back image
   uint32_t _attemptedAt = 0;
   int _applyChannel = 0;
+  bool _markerPending = false;
+  uint32_t _markerRetryAt = 0;
   bool _busy = false;
   bool _networkClaimed = false;
   void release();
+  bool readMarker();
   bool request(OtaJob job, String& err);
   void run(JsonObjectConst info);
-  bool download(const String& httpsUrl, const String& httpUrl, size_t size, const String& md5, int ch, String& err);
+  bool download(const String& httpsUrl, const String& httpUrl, size_t size, const String& md5, int ch,
+                const String& version, String& err);
   void status(int ch, int st);
   void progress(int ch, int pct);
 };

@@ -1,172 +1,173 @@
-// outbox.cpp 📬 Очередь отчётов DP на время без связи (порт mpy/lib/outbox.py).
-// Файл JSON Lines; читаем построчно — на ESP32 без PSRAM файл в 512 КБ в ОЗУ не влезет.
+// outbox.cpp 📬 Очередь отчётов DP на время без связи.
 #include "outbox.h"
+#include <algorithm>
 #include <ctype.h>
 #include "log.h"
+#include "storage.h"
 
 namespace {
 constexpr size_t TRIM_TO = Outbox::MAX_BYTES / 2;
+// Исключаем чрезмерные записи из повреждённого файла; обычный снимок DP значительно меньше.
+constexpr size_t MAX_RECORD = 16 * 1024;
 
-// Строка из файла без завершающих \r\n; false — конец файла
-bool readLine(File& f, String& line) {
-  line = "";
-  bool any = false;
-  while (f.available()) {
-    int c = f.read();
-    if (c < 0) break;
-    any = true;
-    if (c == '\n') break;
-    line += (char)c;
+// Физическая строка JSONL как отдельный источник для ArduinoJson. Даже неполный
+// JSON не захватит следующую строку. Подсчёт и обрезка не выделяют память под запись.
+struct JsonLine {
+  File& file;
+  size_t& position;
+  size_t end;
+  size_t bytes = 0;
+  bool done = false, nonblank = false, ioError = false;
+
+  int next() {
+    if (done || position >= end) return -1;
+    const int c = file.read();
+    if (c < 0) { ioError = done = true; return -1; }
+    ++position;
+    if (c == '\n') { done = true; return -1; }
+    ++bytes;
+    if (!isspace((unsigned char)c)) nonblank = true;
+    return c;
   }
-  while (line.endsWith("\r")) line.remove(line.length() - 1);
-  return any;
-}
+  int read() { return bytes < MAX_RECORD ? next() : -1; }
+  void finish() { while (next() >= 0) {} }
+};
 
-bool blank(const String& s) {
-  for (size_t i = 0; i < s.length(); i++)
-    if (!isspace((unsigned char)s[i])) return false;
-  return true;
-}
-
-size_t fileSize(fs::FS& fs, const char* path) {
-  File f = fs.open(path, FILE_READ);
-  if (!f) return 0;
-  size_t n = f.isDirectory() ? 0 : f.size();
-  f.close();
-  return n;
-}
-
-// Заменить файл path содержимым tmp (rename поверх существующего не везде работает)
-bool replaceWith(fs::FS& fs, const String& path, const String& tmp) {
-  if (fs.exists(path.c_str())) fs.remove(path.c_str());
-  if (!fs.rename(tmp.c_str(), path.c_str())) {
-    LOG_E("outbox: не переименовать %s", tmp.c_str());
-    return false;
-  }
-  return true;
+// Копируем неподтверждённый хвост байт в байт, даже если следующий отчёт не помещается в кучу.
+bool keepTail(fs::FS& fs, const char* path, File& src, size_t offset, size_t end) {
+  if (!src.seek(offset)) return false;
+  return writeFile(fs, path, [&](File& out) {
+    uint8_t buf[256];
+    while (offset < end) {
+      const size_t want = std::min(sizeof(buf), end - offset);
+      if (src.read(buf, want) != want || out.write(buf, want) != want) return false;
+      offset += want;
+    }
+    src.close();
+    return true;
+  });
 }
 }  // namespace
 
 Outbox::Outbox(fs::FS& fs, const char* path) : _fs(fs), _path(path) {}
 
 void Outbox::begin() {
-  _count = 0;
-  File f = _fs.open(_path.c_str(), FILE_READ);
-  if (!f || f.isDirectory()) return;
-  String line;
-  while (readLine(f, line))
-    if (!blank(line)) _count++;
-  f.close();
-  if (_count) LOG_I("outbox: %u записей в %s", (unsigned)_count, _path.c_str());
+  _indexed = false;
+  // Пока очередь не прочитана, основной цикл должен повторять flush и не обходить её.
+  _count = 1;
+  if (!recoverFile(_fs, _path.c_str())) return;
+  size_t end = 0;
+  const auto state = fileStatus(_fs, _path.c_str(), &end);
+  if (state == FileStatus::Error) return;
+  size_t count = 0;
+  if (state == FileStatus::Present) {
+    File f = _fs.open(_path.c_str(), FILE_READ);
+    if (!f || f.isDirectory()) return;
+    for (size_t pos = 0; pos < end;) {
+      JsonLine line{f, pos, end};
+      line.finish();
+      if (line.ioError) return;
+      if (line.nonblank) ++count;
+    }
+  }
+  _count = count;
+  _indexed = true;
 }
 
 bool Outbox::put(JsonObjectConst dpsById, uint32_t unix) {
-  if (fileSize(_fs, _path.c_str()) > MAX_BYTES) trimIfNeeded();
-  JsonDocument doc;
-  doc["dps"].set(dpsById);
-  doc["t"] = unix;
-  if (doc.overflowed()) {
-    LOG_E("outbox: нет памяти под запись");
-    return false;
+  if (!_indexed) begin();
+  if (!_indexed) return false;
+  char tail[32];
+  const int tailBytes = snprintf(tail, sizeof(tail), ",\"t\":%lu}\n", (unsigned long)unix);
+  constexpr char prefix[] = "{\"dps\":";
+  const size_t payload = measureJson(dpsById);
+  const size_t bytes = sizeof(prefix) - 1 + payload + tailBytes;
+  if (bytes - 1 > MAX_RECORD) return false;
+  size_t end = 0;
+  if (fileStatus(_fs, _path.c_str(), &end) == FileStatus::Error) return false;
+  if (end > MAX_BYTES) {
+    if (!trim(end) || fileStatus(_fs, _path.c_str(), &end) != FileStatus::Present) return false;
   }
-  File f = _fs.open(_path.c_str(), FILE_APPEND);
-  if (!f) {
-    LOG_E("outbox: не открыть %s", _path.c_str());
-    return false;
+  // a+ позволяет отделить от новой записи неполную последнюю строку после сбоя питания/записи.
+  File f = _fs.open(_path.c_str(), "a+");
+  if (!f) return false;
+  const size_t start = end;
+  size_t separator = 0;
+  if (start) {
+    if (!f.seek(start - 1)) return false;
+    const int last = f.read();
+    if (last < 0 || !f.seek(start)) return false;
+    if (last != '\n') {
+      if (f.write('\n') != 1) return false;
+      separator = 1;
+    }
   }
-  size_t n = serializeJson(doc, f);
-  n += f.print('\n');
+  bool ok = f.write((const uint8_t*)prefix, sizeof(prefix) - 1) == sizeof(prefix) - 1 &&
+            serializeJson(dpsById, f) == payload &&
+            f.write((const uint8_t*)tail, tailBytes) == (size_t)tailBytes;
   f.close();
-  if (n < 2) {
-    LOG_E("outbox: запись в %s не удалась", _path.c_str());
+  size_t size = 0;
+  if (!ok || fileStatus(_fs, _path.c_str(), &size) != FileStatus::Present || size != start + separator + bytes) {
+    _indexed = false;
     return false;
   }
-  _count++;
+  ++_count;
   return true;
 }
 
 size_t Outbox::flush(std::function<bool(JsonObjectConst dps, uint32_t t)> push, uint32_t now, uint32_t freshSec) {
+  if (!_indexed) begin();
+  size_t end = 0;
+  if (!_indexed || fileStatus(_fs, _path.c_str(), &end) != FileStatus::Present) return 0;
   File f = _fs.open(_path.c_str(), FILE_READ);
   if (!f || f.isDirectory()) return 0;
-  String tmp = _path + ".tmp";
-  File rest;                     // открываем только при первом сбое: туда идёт неотправленное
-  size_t sent = 0, kept = 0;
-  bool failed = false;
-  String line;
-  while (readLine(f, line)) {
-    if (blank(line)) continue;
-    if (!failed) {
-      bool ok = true;            // битая строка — выбрасываем
+  size_t pos = 0, consumed = 0, sent = 0;
+  while (pos < end) {
+    const size_t start = pos;
+    JsonLine line{f, pos, end};
+    bool retry = false;
+    {
       JsonDocument doc;
-      if (!deserializeJson(doc, line) && doc["dps"].is<JsonObjectConst>()) {
+      const DeserializationError err = deserializeJson(doc, line);
+      line.finish();
+      if (line.ioError) return sent;   // оригинал остаётся целиком, возможна повторная доставка
+      if (!line.nonblank) continue;
+      if (line.bytes <= MAX_RECORD && err == DeserializationError::NoMemory) {
+        retry = true;
+      } else if (line.bytes <= MAX_RECORD && !err && doc["dps"].is<JsonObjectConst>()) {
         uint32_t t = doc["t"].as<uint32_t>();
-        if (now && (int64_t)now - (int64_t)t < (int64_t)freshSec) t = 0;   // свежее — без метки времени
-        ok = push(doc["dps"].as<JsonObjectConst>(), t);
-      }
-      if (ok) {
-        sent++;
-        continue;
-      }
-      failed = true;
-      rest = _fs.open(tmp.c_str(), FILE_WRITE);
-      if (!rest) {
-        LOG_E("outbox: не открыть %s", tmp.c_str());
-        break;
+        if (now && (int64_t)now - t < (int64_t)freshSec) t = 0;
+        retry = !push(doc["dps"].as<JsonObjectConst>(), t);
+        if (!retry) ++sent;
       }
     }
-    rest.print(line);
-    rest.print('\n');
-    kept++;
+    if (retry) {
+      if (consumed && keepTail(_fs, _path.c_str(), f, start, end))
+        _count -= std::min(_count, consumed);
+      else if (consumed) _indexed = false;
+      return sent;
+    }
+    ++consumed;   // доставленная либо повреждённая запись
   }
   f.close();
-  if (failed && rest) {
-    rest.close();
-    if (!replaceWith(_fs, _path, tmp)) kept = _count > sent ? _count - sent : 0;
-  } else if (failed) {
-    kept = _count > sent ? _count - sent : 0;   // файл не переписан: всё осталось на месте
-  } else {
-    _fs.remove(_path.c_str());
-    kept = 0;
-  }
-  _count = kept;
-  if (sent) LOG_I("outbox: отправлено %u, осталось %u", (unsigned)sent, (unsigned)kept);
+  if (_fs.remove(_path.c_str())) _count = 0;
   return sent;
 }
 
-void Outbox::trimIfNeeded() {
-  // Проход 1: суммарная длина непустых строк; проход 2: пропускаем старые, пока не влезем в TRIM_TO
+bool Outbox::trim(size_t end) {
   File f = _fs.open(_path.c_str(), FILE_READ);
-  if (!f || f.isDirectory()) return;
-  size_t total = 0;
-  String line;
-  while (readLine(f, line))
-    if (!blank(line)) total += line.length() + 1;
-  f.close();
-  if (total <= TRIM_TO) return;
-
-  String tmp = _path + ".tmp";
-  File out = _fs.open(tmp.c_str(), FILE_WRITE);
-  f = _fs.open(_path.c_str(), FILE_READ);
-  if (!out || !f) {
-    LOG_E("outbox: не открыть файлы для обрезки");
-    return;
+  if (!f || f.isDirectory()) return false;
+  size_t pos = 0, dropped = 0;
+  while (end - pos > TRIM_TO) {
+    JsonLine line{f, pos, end};
+    line.finish();
+    if (line.ioError) return false;
+    if (line.nonblank) ++dropped;
   }
-  size_t kept = 0, dropped = 0;
-  while (readLine(f, line)) {
-    if (blank(line)) continue;
-    if (total > TRIM_TO) {
-      total -= line.length() + 1;
-      dropped++;
-      continue;
-    }
-    out.print(line);
-    out.print('\n');
-    kept++;
+  if (!keepTail(_fs, _path.c_str(), f, pos, end)) {
+    _indexed = false;
+    return false;
   }
-  f.close();
-  out.close();
-  if (replaceWith(_fs, _path, tmp)) {
-    _count = kept;
-    LOG_W("outbox: переполнение, выброшено %u старых записей", (unsigned)dropped);
-  }
+  _count -= std::min(_count, dropped);
+  return true;
 }

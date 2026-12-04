@@ -185,7 +185,7 @@ export default function ChannelPage() {
             title={t('calibration')}
             label={
               live && adc
-                ? `${t('adc_now')} ${adc.cur} · ${t('adc_wet')} ${adc.min} · ${t('adc_dry')} ${
+                ? `${t('wz_adc_periodic')} ${adc.cur} · ${t('adc_wet')} ${adc.min} · ${t('adc_dry')} ${
                     adc.max
                   }`
                 : ''

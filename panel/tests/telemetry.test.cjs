@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { isTelemetryLive, soilHumidity } = require('../src/lib/telemetry.ts');
+const { isTelemetryLive, soilHumidity, telemetrySampleTime } = require('../src/lib/telemetry.ts');
 
 const sampledAt = 1_800_000_000;
 const now = sampledAt * 1000;
@@ -31,4 +31,16 @@ test('distinguishes measured zero from absent or invalid soil readings', () => {
   assert.equal(soilHumidity(1, 48, { sampled_at: sampledAt, soil_mask: 0 }, true), undefined);
   assert.equal(soilHumidity(1, 48, { sampled_at: sampledAt, soil_mask: 257 }, true), undefined);
   assert.equal(soilHumidity(1, 48, partialReport, false), undefined);
+});
+
+test('a retained sys_info report expires on both current and legacy firmware', () => {
+  const legacy = { t: sampledAt };
+  const modern = { t: sampledAt + 90, sampled_at: sampledAt, soil_mask: 255 };
+  for (const report of [legacy, modern]) {
+    assert.equal(telemetrySampleTime(report), sampledAt);
+    assert.equal(isTelemetryLive(report, true, now + 150_000), true);
+    assert.equal(isTelemetryLive(report, true, now + 150_001), false);
+  }
+  assert.equal(isTelemetryLive({ t: sampledAt, soil_mask: 255 }, true, now), false);
+  assert.equal(isTelemetryLive({ t: sampledAt, sampled_at: null }, true, now), false);
 });

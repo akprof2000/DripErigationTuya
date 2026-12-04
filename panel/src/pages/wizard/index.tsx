@@ -1,86 +1,77 @@
 // Мастер: калибровка датчика (calib), поиск датчика (search), ручной ввод мин/макс (manual).
 // Протокол: команда JSON в DP wizard, ответ JSON в DP wizard_state (docs/dp.md).
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { View, Text, useQuery, navigateBack } from '@ray-js/ray';
 import { NavBar, Button, Field } from '@ray-js/smart-ui';
 import { useActions, useProps } from '@ray-js/panel-sdk';
 import { t, parseAdcRaw, parseSysInfo } from '@/lib/dp';
+import { ManualLimits, manualLimitsFromAdc, validManualLimits } from '@/lib/adc';
 import { useLiveTelemetry } from '@/lib/hooks';
+import { telemetrySampleTime } from '@/lib/telemetry';
+import { createWizardExchange, WizardCommand, WizardState, WizardStatus } from '@/lib/wizard';
 import styles from '@/components/common.module.less';
 import page from '../home/index.module.less';
 
-type WizardState = {
-  op: string;
-  step?: 'wet' | 'dry' | 'finish' | 'done';
-  ch?: number;
-  ok?: boolean;
-  err?: string;
-  wet?: number;
-  dry?: number;
-  min?: number;
-  max?: number;
-  found?: number;
-};
-
 const STEPS = ['wet', 'dry', 'finish'] as const;
-
-function parseState(raw: string | undefined): WizardState {
-  try {
-    return raw ? JSON.parse(raw) : { op: 'idle' };
-  } catch {
-    return { op: 'idle' };
-  }
-}
 
 export default function WizardPage() {
   const query = useQuery<{ op?: string; ch?: string }>();
   const op = query.op === 'search' || query.op === 'manual' ? query.op : 'calib';
   const ch = Number(query.ch) || 1;
-  const actions = useActions();
-  const state = parseState(useProps(p => p.wizard_state as string));
-  const live = useLiveTelemetry(parseSysInfo(useProps(p => p.sys_info as string)));
-  const adc = parseAdcRaw(useProps(p => p.adc_raw as string))[ch - 1];
-  const [waiting, setWaiting] = useState(op !== 'manual');
-  const [min, setMin] = useState('');
-  const [max, setMax] = useState('');
-  const lastRaw = useRef('');
+  return <WizardSession key={`${op}:${ch}`} op={op} ch={ch} />;
+}
 
-  const send = (cmd: Record<string, unknown>) => {
-    setWaiting(true);
-    actions.wizard.set(JSON.stringify(cmd));
+function WizardSession({ op, ch }: { op: WizardCommand['op']; ch: number }) {
+  const actions = useActions();
+  const raw = useProps(p => p.wizard_state as string | undefined);
+  const sys = parseSysInfo(useProps(p => p.sys_info as string));
+  const live = useLiveTelemetry(sys);
+  const adc = parseAdcRaw(useProps(p => p.adc_raw as string))[ch - 1];
+  const [{ waiting, error, state }, setStatus] = useState<WizardStatus>({ waiting: false });
+  const [exchange] = useState(() => createWizardExchange(setStatus));
+  const [draft, setDraft] = useState<ManualLimits>();
+  const limits = draft ?? manualLimitsFromAdc(adc, live && telemetrySampleTime(sys) !== undefined);
+  const { min, max } = limits;
+
+  const changeLimit = (field: keyof ManualLimits, value: string) => {
+    setDraft(current => ({ ...(current ?? limits), [field]: value }));
   };
 
-  // старт мастера при открытии; при уходе со страницы незавершённый мастер отменяем
+  const publish = (value: string) => actions.wizard.set(value);
+  const send = (cmd: WizardCommand) => exchange.send(cmd, raw, publish);
+  const channel = op === 'search' ? undefined : ch;
+  const start = () => send({ op, ch: channel, step: 'start' });
+
   useEffect(() => {
-    if (op === 'calib') send({ op: 'calib', ch, step: 'start' });
-    if (op === 'search') send({ op: 'search', step: 'start' });
-    return () => {
-      const s = parseState(lastRaw.current);
-      if (s.op === op && s.step && s.step !== 'done')
-        actions.wizard.set(JSON.stringify({ op, step: 'cancel' }));
-    };
+    if (op !== 'manual') start();
+    return () => exchange.close(publish);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const raw = JSON.stringify(state);
-  useEffect(() => {
-    lastRaw.current = raw;
-    setWaiting(false);
-  }, [raw]);
+  useEffect(() => exchange.receive(raw), [exchange, raw]);
 
-  const mine = state.op === op;
-  const step = mine ? state.step : undefined;
+  const step = state?.err === 'bad_step' ? undefined : state?.step;
+  const done = step === 'done' && (op !== 'manual' || (state?.ok === true && !state.err));
   const title = op === 'search' ? t('wz_search_title') : t('wz_calib_title', ch);
+  const minValue = Number(min);
+  const maxValue = Number(max);
+  const hasLimits = min.trim() !== '' && max.trim() !== '';
+  const validLimits = hasLimits && validManualLimits(minValue, maxValue);
+  const canRestart = !waiting && (!!error || state?.err === 'bad_step');
 
-  const resultText = () => {
-    if (state.ok) {
+  const errorText = (err: string) => {
+    const key = `wz_err_${err}`;
+    const text = t(key);
+    return text && text !== key ? text : t('wz_err_other', err);
+  };
+
+  const resultText = (state: WizardState) => {
+    if (state.ok && !state.err) {
       if (op === 'calib') return t('wz_ok_calib', state.min ?? 0, state.max ?? 0);
       if (op === 'manual') return t('wz_ok_manual', state.min ?? 0, state.max ?? 0);
       return t('wz_ok_search', state.found ?? 0);
     }
-    const key = `wz_err_${state.err}`;
-    const text = t(key);
-    return text && text !== key ? text : t('wz_err_other', state.err ?? '?');
+    return errorText(state.err ?? '?');
   };
 
   return (
@@ -101,24 +92,29 @@ export default function WizardPage() {
             </View>
           )}
 
-          {op === 'manual' && step !== 'done' && (
+          {op === 'manual' && !done && (
             <View>
               <Field
                 label={t('adc_wet')}
                 type="number"
                 value={min}
-                onChange={(e: any) => setMin(String(e.detail))}
+                disabled={waiting}
+                onChange={(e: any) => changeLimit('min', String(e.detail))}
               />
               <Field
                 label={t('adc_dry')}
                 type="number"
                 value={max}
-                onChange={(e: any) => setMax(String(e.detail))}
+                disabled={waiting}
+                onChange={(e: any) => changeLimit('max', String(e.detail))}
               />
               {live && adc && (
                 <Text className={styles.muted}>
-                  {t('adc_now')} {adc.cur}
+                  {t('wz_adc_periodic')} {adc.cur}
                 </Text>
+              )}
+              {hasLimits && !validLimits && (
+                <Text className={styles.muted}>{t('wz_err_range')}</Text>
               )}
             </View>
           )}
@@ -131,49 +127,72 @@ export default function WizardPage() {
               </Text>
               {op === 'calib' && live && adc && (
                 <Text className={`${styles.muted} ${styles.center}`}>
-                  {t('adc_now')} {adc.cur}
-                  {state.wet !== undefined ? ` · ${t('adc_wet')} ${state.wet}` : ''}
+                  {t('wz_adc_periodic')} {adc.cur}
+                </Text>
+              )}
+              {state?.wet !== undefined && (
+                <Text className={`${styles.muted} ${styles.center}`}>
+                  {t('adc_wet')} {state.wet}
+                  {state.dry !== undefined ? ` · ${t('adc_dry')} ${state.dry}` : ''}
                 </Text>
               )}
             </View>
           )}
 
-          {mine && step === 'done' && (
-            <Text className={`${styles.big} ${styles.center}`}>{resultText()}</Text>
+          {state && done && (
+            <Text className={`${styles.big} ${styles.center}`}>{resultText(state)}</Text>
           )}
           {waiting && <Text className={`${styles.muted} ${styles.center}`}>{t('wz_waiting')}</Text>}
-          {mine && state.err === 'bad_step' && (
-            <Text className={styles.muted}>{t('wz_err_bad_step')}</Text>
+          {!waiting && (error || (!done && state?.err)) && (
+            <Text className={styles.muted}>{errorText(error ?? state?.err ?? '?')}</Text>
           )}
         </View>
 
         <View className={styles.buttons}>
-          {step === 'done' ? (
-            <Button block type="primary" onClick={() => navigateBack()}>
-              {t('close')}
-            </Button>
+          {done ? (
+            <>
+              {op === 'manual' && (
+                <Button block type="primary" onClick={exchange.editManual}>
+                  {t('wz_edit_manual')}
+                </Button>
+              )}
+              <Button block plain={op === 'manual'} type="primary" onClick={() => navigateBack()}>
+                {t('close')}
+              </Button>
+            </>
           ) : op === 'manual' ? (
             <Button
               block
               type="primary"
-              onClick={() =>
-                send({ op: 'manual', ch, min: Number(min) || 0, max: Number(max) || 0 })
-              }
+              disabled={waiting || !validLimits}
+              onClick={() => {
+                setDraft(limits);
+                send({ op: 'manual', ch, min: minValue, max: maxValue });
+              }}
             >
               {t('save')}
             </Button>
           ) : (
             <>
-              <Button block plain onClick={() => send({ op, step: 'cancel' })}>
+              <Button
+                block
+                plain
+                disabled={waiting}
+                onClick={() => send({ op, ch: channel, step: 'cancel' })}
+              >
                 {t('btn_cancel')}
               </Button>
               <Button
                 block
                 type="primary"
-                disabled={waiting || !step}
-                onClick={() => send({ op, step: step === 'finish' ? 'finish' : 'next' })}
+                disabled={waiting || (!step && !canRestart)}
+                onClick={() =>
+                  canRestart
+                    ? start()
+                    : send({ op, ch: channel, from: step, step: step === 'finish' ? 'finish' : 'next' })
+                }
               >
-                {step === 'finish' ? t('finish') : t('next')}
+                {canRestart ? t('wz_restart') : t(step === 'finish' ? 'finish' : 'next')}
               </Button>
             </>
           )}

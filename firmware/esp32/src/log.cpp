@@ -1,5 +1,7 @@
 // log.cpp 📝 Печать строки лога: чч:мм:сс <уровень> сообщение (до синхронизации времени — аптайм)
 #include "log.h"
+
+#if LOG_LEVEL >= LOG_LEVEL_ERROR
 #include <stdarg.h>
 #include <time.h>
 
@@ -20,3 +22,4 @@ void logPrintf(char level, const char* fmt, ...) {
                   (unsigned long)(s % 60), level, buf);
   }
 }
+#endif

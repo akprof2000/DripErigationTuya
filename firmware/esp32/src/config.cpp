@@ -13,22 +13,35 @@ void pick(JsonObjectConst o, const char* key, T& field) {
   if (v.is<T>()) field = v.as<T>();
 }
 
-void pickStr(JsonObjectConst o, const char* key, String& field) {
+bool pickStr(JsonObjectConst o, const char* key, String& field) {
   JsonVariantConst v = o[key];
-  if (v.is<const char*>()) field = v.as<const char*>();
+  if (!v.is<const char*>()) return true;
+  const char* value = v.as<const char*>();
+  field = value;
+  return field == value;
 }
 
 }  // namespace
 
 bool Config::load(fs::FS& fs, const char* path) {
   *this = Config();
-  String text = readFile(fs, path);
-  if (text.isEmpty()) {
+  _canSave = false;
+  if (!recoverFile(fs, path)) return false;
+  size_t bytes = 0;
+  const auto state = fileStatus(fs, path, &bytes);
+  if (state == FileStatus::Missing) {
+    _canSave = true;
+    return false;
+  }
+  if (state != FileStatus::Present || bytes > 16384) return false;
+  File file = fs.open(path, FILE_READ);
+  if (!file || file.isDirectory()) {
     LOG_W("config: %s нет — умолчания", path);
     return false;
   }
   JsonDocument doc;
-  DeserializationError e = deserializeJson(doc, text);
+  DeserializationError e = deserializeJson(doc, file);
+  file.close();
   if (e || !doc.is<JsonObjectConst>()) {
     LOG_E("config: %s не разобран (%s) — умолчания", path, e.c_str());
     return false;
@@ -53,10 +66,13 @@ bool Config::load(fs::FS& fs, const char* path) {
   for (JsonObjectConst c : chs) {
     if (i >= NUM_CHANNELS) break;
     ChannelCfg& ch = channels[i++];
-    pickStr(c, "name", ch.name);
+    if (!pickStr(c, "name", ch.name) || !pickStr(c, "mode", ch.mode)) {
+      *this = Config();
+      _canSave = false;
+      return false;
+    }
     if (ch.name == "🌱 Растение") ch.name = "";   // старое умолчание из бота
     pick(c, "border", ch.border);
-    pickStr(c, "mode", ch.mode);
     pick(c, "min_val", ch.minVal);
     pick(c, "max_val", ch.maxVal);
   }
@@ -70,11 +86,13 @@ bool Config::load(fs::FS& fs, const char* path) {
     LOG_I("config: границы датчиков по умолчанию [%d; %d]", SOIL_ADC_WET, SOIL_ADC_DRY);
   }
   calibDefaults = CALIB_DEFAULTS_VERSION;
+  _canSave = true;
   LOG_I("config: %s загружен", path);
   return true;
 }
 
 bool Config::save(fs::FS& fs, const char* path) const {
+  if (!_canSave) return false;
   JsonDocument doc;
   doc["run_on_rain"] = runOnRain;
   doc["run_on_night"] = runOnNight;
@@ -105,12 +123,10 @@ bool Config::save(fs::FS& fs, const char* path) const {
     LOG_E("config: нет памяти под JSON");
     return false;
   }
-  String text;
-  serializeJson(doc, text);
-  if (!writeFile(fs, path, text)) {
+  if (!writeJsonFile(fs, path, doc)) {
     LOG_E("config: не сохранён %s", path);
     return false;
   }
-  LOG_D("config: сохранён %s (%u байт)", path, (unsigned)text.length());
+  LOG_D("config: сохранён %s", path);
   return true;
 }

@@ -25,9 +25,16 @@ constexpr uint32_t DEV_ATTRIBUTE = 1u << 11;    // ATTRIBUTE_OTA: устройс
 constexpr int MQ_DPS_PUSH = 4, MQ_DPS_ON = 5, MQ_RESET = 11, MQ_TOKEN = 46;
 constexpr const char* IOTDNS = "https://h1.iot-dns.com/v1/url_config";
 constexpr uint32_t BACKOFF_MAX = 300;
+constexpr uint32_t NETWORK_PAUSE_TIMEOUT_MS = 15000;
 constexpr size_t FRAME_OVERHEAD = 12 + 12 + 16;   // заголовок + nonce + tag
 
 uint32_t unixTime() { return (uint32_t)time(nullptr); }
+
+bool encodeJson(const JsonDocument& doc, String& out) {
+  if (doc.overflowed()) return false;
+  const size_t size = measureJson(doc);
+  return out.reserve(size) && serializeJson(doc, out) == size && out.length() == size;
+}
 
 uint32_t be32(const uint8_t* p) {
   return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
@@ -53,7 +60,10 @@ uint32_t frameSeq(const uint8_t* p, size_t n) {
   return 0;
 }
 
-const char* stateName(int s) { return s == 0 ? "wait" : s == 1 ? "bind" : "online"; }
+const char* stateName(int s) {
+  static const char* const names[] = {"wait", "bind", "online", "activating", "connecting"};
+  return names[s];
+}
 }  // namespace
 
 Tuya::Tuya(const String& pid, const String& uuid, const String& authkey, const String& version,
@@ -61,9 +71,10 @@ Tuya::Tuya(const String& pid, const String& uuid, const String& authkey, const S
     : _pid(pid), _uuid(uuid), _authkey(authkey), _version(version), _statePath(statePath) {}
 
 void Tuya::begin() {
-  loadState();
+  _stateLoaded = loadState();
   _retryAt = millis();
   _backoff = 5;
+  if (!_stateLoaded) { LOG_W("tuya: повторю чтение привязки при подключении"); return; }
   LOG_I("tuya: %s", activated() ? ("устройство активировано, devId " + _st.devId).c_str()
                                 : "устройство не привязано, ждём QR");
 }
@@ -73,27 +84,40 @@ String Tuya::qrUrl() const {
 }
 
 // ---------------------------------------------------------------- хранилище
-void Tuya::loadState() {
+bool Tuya::loadState() {
   _st = Stored();
   const String data = readFile(cfgFs(), _statePath.c_str());
-  if (data.length() == 0) return;
-  JsonDocument doc;
-  if (deserializeJson(doc, data)) {
-    LOG_W("tuya: %s повреждён, считаем устройство непривязанным", _statePath.c_str());
-    return;
+  if (data.isEmpty()) {
+    if (!recoverFile(cfgFs(), _statePath.c_str())) return false;
+    size_t size = 0;
+    const auto status = fileStatus(cfgFs(), _statePath.c_str(), &size);
+    return status == FileStatus::Missing || (status == FileStatus::Present && !size);
   }
-  _st.region = doc["region"] | "";
-  _st.env = doc["env"] | "pro";
-  _st.devId = doc["devId"] | "";
-  _st.secKey = doc["secKey"] | "";
-  _st.localKey = doc["localKey"] | "";
+  JsonDocument doc;
+  auto error = deserializeJson(doc, data);
+  if (error == DeserializationError::NoMemory) return false;
+  if (error) {
+    LOG_W("tuya: %s повреждён, считаем устройство непривязанным", _statePath.c_str());
+    return true;
+  }
+  Stored loaded;
+  auto copy = [&](String& value, const char* name, const char* fallback) {
+    const char* text = doc[name] | fallback;
+    value = text;
+    return value == text;
+  };
+  if (!copy(loaded.region, "region", "") || !copy(loaded.env, "env", "pro") ||
+      !copy(loaded.devId, "devId", "") || !copy(loaded.secKey, "secKey", "") ||
+      !copy(loaded.localKey, "localKey", "")) return false;
+  _st = std::move(loaded);
   if (_st.devId.length() && (_st.secKey.length() == 0 || _st.localKey.length() == 0)) {
     LOG_W("tuya: в %s нет ключей устройства, привязка сброшена", _statePath.c_str());
     _st.devId = "";
   }
+  return true;
 }
 
-void Tuya::saveState() const {
+void Tuya::saveState() {
   JsonDocument doc;
   if (_st.region.length()) {
     doc["region"] = _st.region;
@@ -104,16 +128,20 @@ void Tuya::saveState() const {
     doc["secKey"] = _st.secKey;
     doc["localKey"] = _st.localKey;
   }
-  String out;
-  serializeJson(doc, out);
-  if (!writeFile(cfgFs(), _statePath.c_str(), out)) LOG_E("tuya: не удалось записать %s", _statePath.c_str());
+  _stateDirty = !writeJsonFile(cfgFs(), _statePath.c_str(), doc);
+  if (_stateDirty) {
+    _saveRetryAt = millis() + 5000;
+    LOG_E("tuya: не удалось записать %s, повтор через 5 с", _statePath.c_str());
+  }
 }
 
 // ---------------------------------------------------------------- главный шаг
 void Tuya::setPaused(bool paused) {
+  if (_paused == paused) return;
   _paused = paused;
   if (paused) {
     if (_state != State::Wait || _mq.connected()) {
+      releaseNetworkClaim();
       _mq.close();
       _state = State::Wait;
       LOG_I("tuya: сеть пропала, соединение закрыто");
@@ -125,18 +153,34 @@ void Tuya::setPaused(bool paused) {
 }
 
 void Tuya::loop() {
+  if (_stateDirty && (int32_t)(millis() - _saveRetryAt) >= 0) saveState();
   if (_paused) return;
   if (_state == State::Wait) {
-    if ((int32_t)(millis() - _retryAt) >= 0) start();
+    if ((int32_t)(millis() - _retryAt) < 0) return;
+    _state = State::Connecting;
+    _retryAt = millis() + NETWORK_PAUSE_TIMEOUT_MS;
+  }
+  if (_state == State::Connecting) {
+    if ((int32_t)(millis() - _retryAt) >= 0) {
+      fail("таймаут ожидания TLS для подключения");
+    } else if (!networkReady || networkReady()) {
+      if (!_stateLoaded) _stateLoaded = loadState();
+      if (_stateLoaded) start();
+      else fail("не удалось прочитать привязку");
+    }
     return;
   }
-  // Обратные вызовы внутри _mq.loop() могут сами закрыть соединение и перевести автомат в Wait
-  // (активация, сброс, fail) — тогда это не ошибка
-  if (!_mq.loop() && _state != State::Wait) fail(_mq.lastError());
+  if (_state == State::Activating) {
+    finishBind();
+    return;
+  }
+  // A bind token or reset intentionally closes MQTT from inside its callback.
+  if (!_mq.loop() && (_state == State::Bind || _state == State::Online)) fail(_mq.lastError());
 }
 
 void Tuya::fail(const String& why) {
   LOG_W("tuya: %s: %s → повтор через %u с", stateName((int)_state), why.c_str(), (unsigned)_backoff);
+  releaseNetworkClaim();
   _mq.close();
   _state = State::Wait;
   _retryAt = millis() + _backoff * 1000;
@@ -158,7 +202,7 @@ bool Tuya::endpoints() {
     cfg["env"] = _st.env;
   }
   String body;
-  serializeJson(cfg, body);
+  if (!encodeJson(cfg, body)) return false;
   JsonDocument r;
   String err;
   if (!httpPostJson(IOTDNS, body, "application/json", r, err)) {
@@ -199,6 +243,7 @@ void Tuya::start() {
       fail("subscribe");
       return;
     }
+    releaseNetworkClaim();
     _state = State::Bind;
     LOG_I("tuya: ждём привязку (QR передан в onQrcode)");
     if (onQrcode) onQrcode(qrUrl());
@@ -213,6 +258,7 @@ void Tuya::start() {
       fail("subscribe");
       return;
     }
+    releaseNetworkClaim();
     _state = State::Online;
     _backoff = 5;
     LOG_I("tuya: онлайн, devId %s", dev.c_str());
@@ -225,47 +271,57 @@ void Tuya::onBindMessage(const String& topic, const uint8_t* p, size_t n) {
   (void)topic;
   uint8_t key[16];
   key16(_authkey, key);
-  String json;
-  if (!unpack(key, p, n, json)) {
-    LOG_W("tuya: кадр привязки не расшифрован (%u байт)", (unsigned)n);
-    return;
-  }
   JsonDocument doc;
-  if (deserializeJson(doc, json)) {
-    LOG_W("tuya: кадр привязки — не JSON");
+  if (!unpack(key, p, n, doc)) {
+    LOG_W("tuya: неверный кадр привязки (%u байт)", (unsigned)n);
     return;
   }
   if ((doc["protocol"] | -1) != MQ_TOKEN) return;
   JsonObjectConst d = doc["data"].as<JsonObjectConst>();
-  const String token = d["token"] | "";
-  const String region = d["region"] | "";
-  const String env = d["regist"] | "pro";
-  if (token.length() == 0) {
+  _bindToken = d["token"] | "";
+  if (_bindToken.length() == 0) {
     LOG_W("tuya: сообщение привязки без токена");
     return;
   }
-  LOG_I("tuya: токен получен, регион %s", region.c_str());
-  _st.region = region;
-  _st.env = env;
+  _st.region = d["region"] | "";
+  _st.env = d["regist"] | "pro";
+  LOG_I("tuya: токен получен, регион %s", _st.region.c_str());
+  _mq.close();   // QoS 1 was acknowledged before MQTT delivered this callback.
+  _state = State::Activating;
+  _retryAt = millis() + NETWORK_PAUSE_TIMEOUT_MS;
+  if (networkReady) networkReady();   // request pause, then return the MQTT packet buffer
+}
+
+void Tuya::releaseNetworkClaim() {
+  if (_state != State::Activating && _state != State::Connecting) return;
+  if (_state == State::Activating) _bindToken = "";
+  if (releaseNetwork) releaseNetwork();
+}
+
+void Tuya::finishBind() {
+  if ((int32_t)(millis() - _retryAt) >= 0) {
+    fail("таймаут ожидания TLS для привязки");
+    return;
+  }
+  if (networkReady && !networkReady()) return;
+  LOG_I("tuya: TLS для привязки свободен, heap=%u largest=%u", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
   if (!endpoints()) {   // адреса региона устройства
     fail("iot-dns региона");
     return;
   }
-  if (!activate(token, region, env)) {
+  if (!activate(_bindToken)) {
     fail("активация");
     return;
   }
   saveState();
   LOG_I("tuya: активировано, devId %s", _st.devId.c_str());
-  _mq.close();
+  releaseNetworkClaim();
   _state = State::Wait;   // сразу переподключаемся уже как devId
   _retryAt = millis();
   _backoff = 5;
 }
 
-bool Tuya::activate(const String& token, const String& region, const String& env) {
-  (void)region;
-  (void)env;
+bool Tuya::activate(const String& token) {
   JsonDocument d;
   d["token"] = token;
   d["softVer"] = _version;
@@ -277,23 +333,23 @@ bool Tuya::activate(const String& token, const String& region, const String& env
   d["cadVer"] = "1.0.3";
   d["cdVer"] = "1.0.0";
   String body;
-  serializeJson(d, body);
+  if (!encodeJson(d, body)) return false;
   JsonDocument res;
   String err;
   if (!atop("thing.device.opensdk.active", "1.0", body, _uuid, _authkey, res, err)) {
     LOG_E("tuya: %s", err.c_str());
     return false;
   }
-  const String devId = res["devId"] | "";
-  const String secKey = res["secKey"] | "";
-  const String localKey = res["localKey"] | "";
+  String devId = res["devId"] | "";
+  String secKey = res["secKey"] | "";
+  String localKey = res["localKey"] | "";
   if (devId.length() == 0 || secKey.length() == 0 || localKey.length() == 0) {
     LOG_E("tuya: в ответе активации нет devId/secKey/localKey");
     return false;
   }
-  _st.devId = devId;
-  _st.secKey = secKey;
-  _st.localKey = localKey;
+  _st.devId = std::move(devId);
+  _st.secKey = std::move(secKey);
+  _st.localKey = std::move(localKey);
   return true;
 }
 
@@ -370,14 +426,15 @@ bool Tuya::atop(const String& api, const String& ver, const String& bodyJson, co
     return false;
   }
   if (r["result"].is<const char*>()) {   // обычно весь ответ зашифрован в result (base64)
-    const String enc = r["result"].as<String>();
-    const size_t max = enc.length() * 3 / 4 + 4;
+    const JsonString enc = r["result"].as<JsonString>();
+    const size_t max = enc.size() * 3 / 4 + 4;
     uint8_t* buf = (uint8_t*)malloc(max);
     if (!buf) {
       err = "ATOP: нет памяти";
       return false;
     }
-    const size_t len = tcrypto::base64Decode(enc, buf, max);
+    const size_t len = tcrypto::base64Decode(enc.c_str(), enc.size(), buf, max);
+    r.clear();   // release the base64 envelope before allocating the plaintext
     if (len < 28) {
       free(buf);
       err = "ATOP " + api + ": повреждённый result";
@@ -398,7 +455,6 @@ bool Tuya::atop(const String& api, const String& ver, const String& bodyJson, co
       return false;
     }
     pt[ptLen] = 0;
-    r.clear();
     DeserializationError e = deserializeJson(r, (const char*)pt);
     free(pt);
     if (e) {
@@ -413,7 +469,7 @@ bool Tuya::atop(const String& api, const String& ver, const String& bodyJson, co
     return false;
   }
   result.clear();
-  result.set(r["result"]);
+  if (!result.set(r["result"])) { err = "ATOP: нет памяти"; return false; }
   return true;
 }
 
@@ -423,8 +479,12 @@ bool Tuya::atopDev(const char* api, const char* ver, JsonObjectConst data, JsonD
     return false;
   }
   String body;
-  serializeJson(data, body);
-  if (body.length() == 0 || body == "null") body = "{}";
+  const size_t size = measureJson(data);
+  if (!body.reserve(size) || serializeJson(data, body) != size || body.length() != size) {
+    err = "ATOP: нет памяти";
+    return false;
+  }
+  if (body == "null") body = "{}";
   return atop(api, ver, body, _st.devId, _st.secKey, result, err);
 }
 
@@ -449,7 +509,7 @@ bool Tuya::packSend(const String& topic, const uint8_t key[16], const String& js
   return ok;
 }
 
-bool Tuya::unpack(const uint8_t key[16], const uint8_t* p, size_t n, String& json) {
+bool Tuya::unpack(const uint8_t key[16], const uint8_t* p, size_t n, JsonDocument& doc) {
   if (n >= 3 && memcmp(p, "2.3", 3) == 0) {
     if (n < FRAME_OVERHEAD || p[11] != 0) {
       LOG_W("tuya: кадр 2.3 повреждён");
@@ -458,10 +518,9 @@ bool Tuya::unpack(const uint8_t key[16], const uint8_t* p, size_t n, String& jso
     const size_t len = n - FRAME_OVERHEAD;
     uint8_t* pt = (uint8_t*)malloc(len + 1);
     if (!pt) return false;
-    const bool ok = tcrypto::gcmDecrypt(key, p + 12, p, 12, p + 24, len, p + n - 16, pt);
+    bool ok = tcrypto::gcmDecrypt(key, p + 12, p, 12, p + 24, len, p + n - 16, pt);
     if (ok) {
-      pt[len] = 0;
-      json = (const char*)pt;
+      ok = !deserializeJson(doc, (const char*)pt, len);
     } else {
       LOG_W("tuya: тег кадра 2.3 не сошёлся (чужой ключ или битые данные)");
     }
@@ -480,14 +539,12 @@ bool Tuya::unpack(const uint8_t key[16], const uint8_t* p, size_t n, String& jso
     uint8_t* pt = (uint8_t*)malloc(n - 15 + 1);
     if (!pt) return false;
     const size_t len = tcrypto::aesEcbDecrypt(key, p + 15, n - 15, pt);
-    if (len) {
-      pt[len] = 0;
-      json = (const char*)pt;
-    } else {
+    const bool ok = len && !deserializeJson(doc, (const char*)pt, len);
+    if (!len) {
       LOG_W("tuya: кадр 2.2: набивка (чужой ключ?)");
     }
     free(pt);
-    return len > 0;
+    return ok;
   }
   LOG_W("tuya: неизвестная версия кадра (%u байт)", (unsigned)n);
   return false;
@@ -498,15 +555,10 @@ void Tuya::onDeviceMessage(const String& topic, const uint8_t* p, size_t n) {
   (void)topic;
   uint8_t key[16];
   deviceKey(key);
-  String json;
-  if (!unpack(key, p, n, json)) return;
+  JsonDocument doc;
+  if (!unpack(key, p, n, doc)) return;
   const uint32_t seq = frameSeq(p, n);
   if (seq > _seq) _seq = seq;
-  JsonDocument doc;
-  if (deserializeJson(doc, json)) {
-    LOG_W("tuya: сообщение облака — не JSON");
-    return;
-  }
   const int proto = doc["protocol"] | -1;
   LOG_D("tuya: протокол %d, seq %u", proto, (unsigned)seq);
   if (proto == MQ_DPS_ON) {
@@ -533,7 +585,7 @@ bool Tuya::publish(int protocol, JsonObjectConst data) {
   doc["t"] = unixTime();
   doc["data"] = data;
   String json;
-  serializeJson(doc, json);
+  if (!encodeJson(doc, json)) return false;
   _seq++;
   uint8_t key[16];
   deviceKey(key);
@@ -554,7 +606,7 @@ bool Tuya::push(JsonObjectConst dps, uint32_t t) {
   d["dps"] = dps;
   if (t) d["t"] = t;   // отчёт задним числом (как tuya_iot_dp_report_json_with_time в TuyaOpen)
   String json;
-  serializeJson(doc, json);
+  if (!encodeJson(doc, json)) return false;
   _seq++;
   uint8_t key[16];
   deviceKey(key);

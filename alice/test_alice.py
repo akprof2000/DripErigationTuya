@@ -189,11 +189,16 @@ class DialogTest(unittest.TestCase):
 
     def test_rain_answers_only_for_a_current_sensor_reading(self):
         for q in ("Идёт ли дождь?", "Что показывает датчик дождя полива?",
-                  "Алиса, спроси у Дачного полива, идёт ли сейчас дождь"):
-            self.assertEqual(dialog.answer(q, {"rain": True}), "Идёт дождь.")
-            self.assertEqual(dialog.answer(q, {"rain": False}), "Дождя нет.")
-            self.assertIn("нет показаний", dialog.answer(q, {}))
-        for q in ("Идёт ли полив в дождь?", "Поливаются ли кабачки, когда идёт дождь?"):
+                  "Алиса, спроси у Дачного полива, идёт ли сейчас дождь",
+                  "Капельный полив, идёт ли дождь?",
+                  "Алиса, спроси у Капельного полива, идёт ли сейчас дождь"):
+            with self.subTest(question=q):
+                self.assertEqual(dialog.answer(q, {"rain": True}), "Идёт дождь.")
+                self.assertEqual(dialog.answer(q, {"rain": False}), "Дождя нет.")
+                self.assertIn("нет показаний", dialog.answer(q, {}))
+        for q in ("Идёт ли полив в дождь?", "Поливаются ли кабачки, когда идёт дождь?",
+                  "Капельный полив, идёт ли полив в дождь?",
+                  "Идёт ли капельный полив, когда идёт дождь?"):
             self.assertIn("клапан", self.ask(q).lower())
             self.assertNotIn("Датчик", self.ask(q))
 
@@ -252,6 +257,15 @@ class DialogTest(unittest.TestCase):
                 r, b = call("/dialog", body=req, token=False)
                 self.assertEqual(r["statusCode"], 200)
                 self.assertEqual(b["response"], {"text": expected, "end_session": end_session})
+
+    def test_protocol_answers_a_rain_question_addressed_to_the_skill_alias(self):
+        index._tuya = FakeTuya()
+        req = {"version": "1.0", "session": {"new": True, "message_id": 0},
+               "request": {"command": "идёт ли дождь",
+                           "original_utterance": "Алиса, спроси у Капельного полива, идёт ли дождь"}}
+        r, b = call("/dialog", body=req, token=False)
+        self.assertEqual(r["statusCode"], 200)
+        self.assertEqual(b["response"], {"text": "Идёт дождь.", "end_session": False})
 
 
 class ProtocolTest(unittest.TestCase):

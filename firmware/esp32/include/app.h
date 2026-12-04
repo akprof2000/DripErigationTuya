@@ -39,6 +39,7 @@ class App {
   uint8_t _lastSoilMask = 0;
   bool _lastSampleReady = false;
   uint32_t _refreshAt = 0;         // _upSec последнего прогона полного снимка через фильтр
+  bool _retryReport = false;
   bool _ntpStarted = false;
   bool _wasOnline = false;
   uint32_t _onlineSince = 0;       // _upSec, когда вышли в облако (0 = офлайн)
@@ -50,9 +51,10 @@ class App {
   bool loadCreds(String& pid, String& uuid, String& authkey);
   void onConnected();
   void onDps(JsonObjectConst dps);
-  void queue(JsonObjectConst packet, bool full);   // packet: code → value (формат Tuya)
+  void reportState(bool full, JsonArrayConst acknowledge = JsonArrayConst());
+  bool queue(JsonObjectConst packet, bool full);
   void sendEvents();
-  bool addSysInfo(JsonObject packet, bool full);
+  bool addSysInfo(JsonObject packet, bool full, bool& qualityChanged);
   void updateFaults();
   void shutdown();
   void tickButton();

@@ -2,7 +2,13 @@
 import { useEffect, useState, useCallback } from 'react';
 import { useProps, useDevice, useActions } from '@ray-js/panel-sdk';
 import { Ch, SysInfo, scaled, parseSysInfo } from './dp';
-import { isTelemetryLive, MAX_CLOCK_LEAD_MS, MAX_SAMPLE_AGE_MS, soilHumidity } from './telemetry';
+import {
+  isTelemetryLive,
+  MAX_CLOCK_LEAD_MS,
+  MAX_SAMPLE_AGE_MS,
+  soilHumidity,
+  telemetrySampleTime,
+} from './telemetry';
 import { loadNames, saveNames } from './cloud';
 
 /** Все DP одной грядки. */
@@ -22,7 +28,7 @@ export function useChannel(ch: Ch, live: boolean, sys: SysInfo) {
 export function useLiveTelemetry(sys: SysInfo) {
   const online = useDevice(d => d.devInfo?.isOnline);
   const [revision, refresh] = useState(0);
-  const sampledAt = sys.sampled_at;
+  const sampledAt = telemetrySampleTime(sys);
 
   useEffect(() => {
     if (

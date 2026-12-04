@@ -32,8 +32,9 @@ class MqttClient {
   uint32_t _lastTx = 0;
   uint32_t _pingSent = 0;   // 0 = PINGREQ не ждёт ответа
   String _err;
-  bool send(uint8_t type, uint8_t flags, const uint8_t* body, size_t len);
+  bool send(uint8_t type, uint8_t flags, const uint8_t* body, size_t len,
+            const uint8_t* payload = nullptr, size_t payloadLen = 0);
   bool readPacket(uint8_t& type, uint8_t& flags, uint8_t*& data, size_t& len, uint32_t timeoutMs);
-  void handlePacket(uint8_t type, uint8_t flags, const uint8_t* data, size_t len);
+  void handlePacket(uint8_t type, uint8_t flags, uint8_t* data, size_t len);
   uint16_t nextPid();
 };

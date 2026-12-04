@@ -36,9 +36,11 @@ class Tuya {
   std::function<void()> onReset;                                     // устройство удалили из приложения (11)
   std::function<void(const String& url)> onQrcode;                   // показать QR привязки
   std::function<void(int protocol, JsonObjectConst data)> onProtocol; // прочие протоколы (15 — OTA)
+  std::function<bool()> networkReady;
+  std::function<void()> releaseNetwork;
 
  private:
-  enum class State { Wait, Bind, Online };
+  enum class State { Wait, Bind, Online, Activating, Connecting };
   struct Stored { String region, env = "pro", devId, secKey, localKey; };
   String _pid, _uuid, _authkey, _version, _statePath;
   Stored _st;
@@ -49,19 +51,25 @@ class Tuya {
   uint32_t _backoff = 5;      // секунд
   uint32_t _seq = 0;
   String _mqttHost, _atopUrl;
+  String _bindToken;
+  bool _stateLoaded = false;
+  bool _stateDirty = false;
+  uint32_t _saveRetryAt = 0;
   uint16_t _mqttPort = 8883;
 
-  void loadState();
-  void saveState() const;
+  bool loadState();
+  void saveState();
   bool endpoints();                                       // h1.iot-dns.com → mqtt/atop адреса
   void start();                                           // подключение bind/online
   void fail(const String& why);
   void onBindMessage(const String& topic, const uint8_t* p, size_t n);
+  void finishBind();
+  void releaseNetworkClaim();
   void onDeviceMessage(const String& topic, const uint8_t* p, size_t n);
-  bool activate(const String& token, const String& region, const String& env);
+  bool activate(const String& token);
   bool atop(const String& api, const String& ver, const String& bodyJson, const String& devIdOrUuid,
             const String& key, JsonDocument& result, String& err);   // общий ATOP (et=3, GCM)
   bool packSend(const String& topic, const uint8_t key[16], const String& json);   // кадр 2.3 GCM
-  bool unpack(const uint8_t key[16], const uint8_t* p, size_t n, String& json);     // 2.3 GCM / 2.2 ECB
+  bool unpack(const uint8_t key[16], const uint8_t* p, size_t n, JsonDocument& doc); // 2.3 GCM / 2.2 ECB
   void deviceKey(uint8_t out[16]) const;                  // ключ кадров online: localKey
 };

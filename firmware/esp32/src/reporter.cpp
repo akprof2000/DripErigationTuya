@@ -38,13 +38,14 @@ const Rule* ruleOf(const char* code) {
 }
 
 // Строковое представление не-числа (строка, bool, null) для сравнения «изменилось ли»
-String textOf(JsonVariantConst v) {
+const char* textOf(JsonVariantConst v, String& serialized) {
   if (v.is<bool>()) return v.as<bool>() ? "true" : "false";
   if (v.is<const char*>()) return v.as<const char*>();
   if (v.isNull()) return "";
-  String s;
-  serializeJson(v, s);   // объекты/массивы — редкость, сравним сериализацию
-  return s;
+  const size_t bytes = measureJson(v);
+  if (!serialized.reserve(bytes) || serializeJson(v, serialized) != bytes || serialized.length() != bytes)
+    return nullptr;
+  return serialized.c_str();
 }
 
 }  // namespace
@@ -64,6 +65,7 @@ Reporter::Last* Reporter::find(const char* code, bool create) {
     return nullptr;
   }
   free->code = code;
+  if (free->code != code) return nullptr;
   free->valid = true;
   free->value = 0;
   free->text = "";
@@ -75,28 +77,38 @@ void Reporter::filter(JsonObjectConst packet, uint32_t now, bool full, JsonObjec
   for (JsonPairConst kv : packet) {
     const char* code = kv.key().c_str();
     JsonVariantConst v = kv.value();
+    if (strcmp(code, "event") == 0) {
+      out[kv.key()].set(v);
+      continue;
+    }
     bool numeric = v.is<double>();        // целые и дробные; bool — нет
     double num = numeric ? v.as<double>() : 0;
-    String text = numeric ? String() : textOf(v);
+    String serialized;
+    const char* text = numeric ? "" : textOf(v, serialized);
 
     const Rule* rule = ruleOf(code);
     Last* prev = find(code, false);
-    bool send = full || !prev || strcmp(code, "event") == 0;
+    bool send = full || !prev || !text;
     if (!send) {
       if (rule) {
         if (now - prev->at >= rule->maxAge) send = true;
         else if (rule->delta && numeric && fabs(num - prev->value) >= rule->delta) send = true;
       } else {
         // остальные DP — при любом отличии от последнего отправленного
-        send = numeric ? (num != prev->value) : (text != prev->text);
+        send = numeric ? (num != prev->value) : (prev->text != text);
       }
     }
     if (!send) continue;
     out[kv.key()].set(v);
+    if (!text) {
+      if (prev) prev->valid = false;
+      continue;
+    }
     Last* l = prev ? prev : find(code, true);
     if (l) {
-      l->value = num;
       l->text = text;
+      if (l->text != text) { l->valid = false; continue; }
+      l->value = num;
       l->at = now;
     }
   }

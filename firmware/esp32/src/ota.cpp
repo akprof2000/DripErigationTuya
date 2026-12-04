@@ -1,7 +1,7 @@
 // ota.cpp 🔄 Обновление прошивки через облако Tuya (порт mpy/lib/ota.py) на OTA-разделы ESP32.
 //
 // Образ качается потоком из HttpResponse.client в Update (Update.h): Update.begin(size),
-// Update.setMD5(md5), Update.write() блоками по 4 КБ, Update.end(true) — библиотека сама
+// Update.setMD5(md5), Update.write() порциями по 512 байт, Update.end() — библиотека сама
 // пишет во второй OTA-раздел, сверяет md5 и назначает раздел загрузочным.
 // Прогресс — протокол 16 {"progress":"50","firmwareType":N} раз в 10 %.
 #include "ota.h"
@@ -20,7 +20,7 @@
 
 namespace {
 constexpr const char* OTA_DIR = "/ota";
-constexpr size_t BLOCK = 4096;                 // блок OTA-раздела
+constexpr size_t BLOCK = 512;                  // Update собирает сектор 4 КБ в собственном буфере
 constexpr uint32_t DOWNLOAD_TIMEOUT_MS = 30000;
 
 // статусы tuya.device.upgrade.status.update (tuya_ota.h)
@@ -65,31 +65,38 @@ void Ota::run(JsonObjectConst info) {
   const String url = info["httpsUrl"] | "";
   const String httpUrl = info["url"] | "";
   const String cdnUrl = info["cdnUrl"] | "";
+#if LOG_LEVEL >= LOG_LEVEL_INFO
   auto hostOf = [](const String& u) { int a = u.indexOf("://"); if (a < 0) return String("-"); int b = u.indexOf('/', a + 3); return u.substring(0, b < 0 ? u.length() : b); };
   LOG_I("ota: источники: https=%s http=%s cdn=%s", hostOf(url).c_str(), hostOf(httpUrl).c_str(), hostOf(cdnUrl).c_str());
+#endif
+#if LOG_LEVEL >= LOG_LEVEL_DEBUG
   {
     String keys;
     for (JsonPairConst kv : info) { keys += kv.key().c_str(); keys += ' '; }
     LOG_D("ota: поля задания: %s", keys.c_str());
   }
+#endif
   String md5 = info["md5"] | "";
   md5.toLowerCase();
   const String version = info["version"] | "?";
   String err;
   LOG_I("ota: %s → %s, %ld байт", _version.c_str(), version.c_str(), size);
-  if (size <= 0 || (url.length() == 0 && httpUrl.length() == 0)) {
+  bool downloaded = false;
+  if (version.isEmpty() || md5.length() != strlen(info["md5"] | "")) {
+    err = "не удалось прочитать version/md5";
+  } else if (size <= 0 || (url.length() == 0 && httpUrl.length() == 0)) {
     err = "в задании нет size/httpsUrl";
   } else {
     status(ch, ST_UPGRADING);
     status(ch, ST_DOWNLOAD_START);
-    download(url, httpUrl, (size_t)size, md5, ch, err);
-    if (err.length() && cdnUrl.length()) {   // запасной источник — CDN
+    downloaded = download(url, httpUrl, (size_t)size, md5, ch, version, err);
+    if (!downloaded && cdnUrl.length()) {   // запасной источник — CDN
       LOG_W("ota: %s; пробую CDN", err.c_str());
       err = "";
-      download(cdnUrl, "", (size_t)size, md5, ch, err);
+      downloaded = download(cdnUrl, "", (size_t)size, md5, ch, version, err);
     }
   }
-  if (err.length()) {
+  if (!downloaded) {
     LOG_E("ota: ошибка: %s", err.c_str());
     status(ch, ST_DOWNLOAD_ERROR);
     status(ch, ST_FAILED);
@@ -98,13 +105,6 @@ void Ota::run(JsonObjectConst info) {
     return;
   }
   status(ch, ST_DOWNLOAD_DONE);
-  ensureDir(cfgFs(), OTA_DIR);
-  JsonDocument a;
-  a["version"] = version;
-  a["type"] = ch;
-  String out;
-  serializeJson(a, out);
-  if (!writeFile(cfgFs(), APPLY, out)) LOG_W("ota: не удалось записать %s", APPLY);
   progress(ch, 100);
   LOG_I("ota: образ записан, перезагрузка");
   if (onBeforeReboot) onBeforeReboot();
@@ -137,7 +137,8 @@ static bool openImage(HTTPClient& http, WiFiClientSecure& tls, WiFiClient& plain
 
 // Скачать образ потоком в Update: сначала httpsUrl, при неудаче — url (http).
 bool Ota::download(const String& httpsUrl, const String& httpUrl, size_t size, const String& md5, int ch,
-                   String& err) {
+                   const String& version, String& err) {
+  if (!tlsHeapAvailable(0, sizeof(sslclient_context))) { err = "нет памяти под TLS"; return false; }
   HTTPClient http;
   WiFiClientSecure tls;
   WiFiClient plain;
@@ -153,10 +154,12 @@ bool Ota::download(const String& httpsUrl, const String& httpUrl, size_t size, c
     }
     LOG_I("ota: качаю по http");
   }
+#if LOG_LEVEL >= LOG_LEVEL_WARN
   const int len = http.getSize();
   if (len >= 0 && (size_t)len != size) {
     LOG_W("ota: Content-Length %d ≠ size %u из задания", len, (unsigned)size);
   }
+#endif
   if (!Update.begin(size)) {   // сам проверяет, что образ влезает в свободный OTA-раздел
     err = String("Update.begin: ") + Update.errorString();
     http.end();
@@ -223,9 +226,23 @@ bool Ota::download(const String& httpsUrl, const String& httpUrl, size_t size, c
     Update.abort();
     return false;
   }
-  if (!Update.end(true)) {   // здесь же сверка md5
+  // Persist the target before Update.end selects a new boot partition. A power loss in
+  // between leaves a failed target for the old firmware to report on its next boot.
+  JsonDocument marker;
+  marker["version"] = version;
+  marker["type"] = ch;
+  const String previous = readFile(cfgFs(), APPLY);
+  if ((!previous.length() && fileStatus(cfgFs(), APPLY) != FileStatus::Missing) ||
+      !ensureDir(cfgFs(), OTA_DIR) || !writeJsonFile(cfgFs(), APPLY, marker)) {
+    err = "не удалось сохранить маркер OTA";
+    Update.abort();
+    return false;
+  }
+  if (!Update.end()) {   // здесь же сверка md5
     err = String("Update.end: ") + Update.errorString();
     Update.abort();
+    if (!(previous.length() ? writeFile(cfgFs(), APPLY, previous) : cfgFs().remove(APPLY)))
+      LOG_W("ota: не удалось восстановить предыдущий маркер OTA");
     return false;
   }
   LOG_I("ota: md5 образа сошёлся, %u байт", (unsigned)got);

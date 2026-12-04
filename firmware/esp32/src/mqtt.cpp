@@ -56,11 +56,17 @@ uint16_t MqttClient::nextPid() {
   return _pid;
 }
 
-// Отправить пакет одним TLS-кадром: фиксированный заголовок + remaining length + тело
-bool MqttClient::send(uint8_t type, uint8_t flags, const uint8_t* body, size_t len) {
+// Префикс и уже зашифрованный payload образуют один MQTT-пакет в TCP-потоке.
+bool MqttClient::send(uint8_t type, uint8_t flags, const uint8_t* body, size_t len,
+                      const uint8_t* payload, size_t payloadLen) {
   if (!_client.connected()) {
     _connected = false;
     _err = "нет соединения";
+    return false;
+  }
+  constexpr size_t maxLength = 268435455;  // MQTT Remaining Length has at most 4 bytes
+  if (len > maxLength || payloadLen > maxLength - len) {
+    _err = "пакет слишком большой";
     return false;
   }
   uint8_t* pkt = (uint8_t*)malloc(len + 5);
@@ -70,7 +76,7 @@ bool MqttClient::send(uint8_t type, uint8_t flags, const uint8_t* body, size_t l
   }
   size_t pos = 0;
   pkt[pos++] = (uint8_t)((type << 4) | (flags & 0x0F));
-  size_t n = len;
+  size_t n = len + payloadLen;
   do {
     uint8_t b = n % 128;
     n /= 128;
@@ -78,8 +84,9 @@ bool MqttClient::send(uint8_t type, uint8_t flags, const uint8_t* body, size_t l
   } while (n);
   if (len) memcpy(pkt + pos, body, len);
   pos += len;
-  const bool ok = _client.write(pkt, pos) == pos;
+  bool ok = _client.write(pkt, pos) == pos;
   free(pkt);
+  if (ok && payloadLen) ok = _client.write(payload, payloadLen) == payloadLen;
   if (!ok) {
     _err = "ошибка записи";
     _connected = false;
@@ -123,12 +130,13 @@ bool MqttClient::readPacket(uint8_t& type, uint8_t& flags, uint8_t*& data, size_
     return false;
   }
   if (n) {
-    data = (uint8_t*)malloc(n);
+    data = (uint8_t*)malloc(n + 1);   // room to terminate even a topic ending at the packet boundary
     if (!data) {
       _err = "нет памяти под пакет";
       _connected = false;
       return false;
     }
+    data[n] = 0;
     if (!readExact(_client, data, n, RX_TIMEOUT_MS)) {
       free(data);
       data = nullptr;
@@ -217,7 +225,7 @@ bool MqttClient::subscribe(const String& topic, uint8_t qos) {
 
 bool MqttClient::publish(const String& topic, const uint8_t* payload, size_t len, uint8_t qos) {
   if (!_connected) return false;
-  const size_t n = 2 + topic.length() + (qos ? 2 : 0) + len;
+  const size_t n = 2 + topic.length() + (qos ? 2 : 0);
   uint8_t* body = (uint8_t*)malloc(n);
   if (!body) return false;
   size_t pos = 0;
@@ -227,20 +235,26 @@ bool MqttClient::publish(const String& topic, const uint8_t* payload, size_t len
     body[pos++] = (uint8_t)(pid >> 8);
     body[pos++] = (uint8_t)pid;
   }
-  if (len) memcpy(body + pos, payload, len);
-  pos += len;
-  const bool ok = send(PUBLISH, (uint8_t)(qos << 1), body, pos);
+  const bool ok = send(PUBLISH, (uint8_t)(qos << 1), body, pos, payload, len);
   free(body);
   return ok;
 }
 
-void MqttClient::handlePacket(uint8_t type, uint8_t flags, const uint8_t* data, size_t len) {
+void MqttClient::handlePacket(uint8_t type, uint8_t flags, uint8_t* data, size_t len) {
   if (type == PUBLISH) {
     if (len < 2) return;
     const size_t tlen = ((size_t)data[0] << 8) | data[1];
     if (2 + tlen > len) return;
-    String topic((const char*)data + 2, tlen);
     size_t pos = 2 + tlen;
+    const uint8_t next = data[pos];
+    data[pos] = 0;   // WString copies length + 1, including a terminator
+    String topic((const char*)data + 2, tlen);
+    data[pos] = next;
+    if (topic.length() != tlen) {
+      _err = "нет памяти под тему";
+      _connected = false;
+      return;
+    }
     if ((flags >> 1) & 3) {   // QoS 1/2: подтверждаем идентификатором пакета
       if (pos + 2 > len) return;
       send(PUBACK, 0, data + pos, 2);

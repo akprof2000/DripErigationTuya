@@ -19,7 +19,7 @@ String hmacSha256Hex(const uint8_t* key, size_t keyLen, const uint8_t* data, siz
 String hmacSha256Hex(const String& key, const String& data);
 
 String base64Encode(const uint8_t* data, size_t len);
-size_t base64Decode(const String& s, uint8_t* out, size_t outMax);   // 0 при ошибке
+size_t base64Decode(const char* s, size_t len, uint8_t* out, size_t outMax);   // 0 при ошибке
 String hexEncode(const uint8_t* data, size_t len);
 size_t hexDecode(const String& s, uint8_t* out, size_t outMax);
 

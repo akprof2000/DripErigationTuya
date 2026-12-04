@@ -169,7 +169,7 @@ void AliceLink::publish(const Device& device, JsonObjectConst full, JsonObjectCo
   _lastSoilMask = mask;
 }
 
-bool AliceLink::pauseForOta() {
+bool AliceLink::pauseNetwork() {
   _paused = true;
   return !_networkActive.load();
 }
@@ -288,7 +288,7 @@ void AliceLink::run() {
       _networkActive = true;
       bool stable = false;
       // Two TLS record buffers plus handshake, preserving space for the control loop.
-      bool room = ESP.getFreeHeap() >= 56000 && ESP.getMaxAllocHeap() >= 18000;
+      bool room = tlsHeapAvailable(56000, 18000);
       if (!_paused && room) {
         AliceSocket socket;
         stable = exchange(socket);

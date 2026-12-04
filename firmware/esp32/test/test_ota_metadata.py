@@ -37,11 +37,17 @@ struct Tuya {
 #pragma once
 #include "Arduino.h"
 extern String saved;
+inline bool failRead=false;
 struct MockFs { bool remove(const char*) {saved.clear();return true;} };
 inline MockFs fs;
 inline auto& cfgFs() { return fs; }
-inline String readFile(MockFs&,const char*) {return saved;}
-inline bool writeFile(MockFs&,const char*,const String& s){saved=s;return true;}
+enum class FileStatus { Missing, Present, Error };
+inline bool recoverFile(MockFs&,const char*) {return true;}
+inline FileStatus fileStatus(MockFs&,const char*,size_t* size) {
+  *size=saved.size();return saved.empty()?FileStatus::Missing:FileStatus::Present;
+}
+inline String readFile(MockFs&,const char*) {return failRead?String():saved;}
+inline bool writeJsonFile(MockFs&,const char*,const JsonDocument& d){saved.clear();serializeJson(d,saved);return true;}
 ''',
     "log.h": r'''
 #pragma once
@@ -112,6 +118,10 @@ int main(){
    assert(r.statuses.empty() && downloads.size()==2 && !r.claimed);
    clockMs+=60000;r.push();r.tick();assert(downloads.size()==2);}
   {markResult=1;assert(!Ota::confirm());markResult=0;assert(Ota::confirm());}
+  {saved=R"({"version":"1.1.18","type":0,"failureReported":true})";failRead=true;
+   Rig r;r.free=true;r.offer="1.1.18";r.ota.onConnected();r.push();r.tick();
+   clockMs+=5000;r.tick();assert(r.calls.empty());failRead=false;clockMs+=5000;
+   r.tick();r.tick();r.tick();assert(r.calls.size()==3 && downloads.size()==2);}
   {OtaSchedule s; s.add(OtaJob::Requested,0xfffffff0u);assert(s.failed(OtaJob::Requested,0xfffffff0u)==5);
    assert(s.next(1000,true,true)==OtaJob::None);assert(s.next(4984,true,true)==OtaJob::Requested);}
   std::cout<<"PASS: metadata TLS gating, offline release, independent and bounded retries, duplicate offers, confirmed install, persistent rollback, failed boot validation, millis wrap"<<std::endl;

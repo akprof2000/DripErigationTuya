@@ -108,6 +108,12 @@ def _event(instance, events):
             "parameters": {"instance": instance, "events": [{"value": e} for e in events]}}
 
 
+def controller_card(name="Контроллер полива", room="Улица"):
+    return {"id": "status", "name": name, "room": room, "type": "devices.types.sensor",
+            "description": "Открыто — открыт хотя бы один клапан грядки. Закрыто — все восемь клапанов закрыты.",
+            "properties": [_event("open", ["opened", "closed"])]}
+
+
 def devices(status, room="Улица"):
     """Описание устройств для /user/devices."""
     out = []
@@ -131,9 +137,7 @@ def devices(status, room="Улица"):
                     "type": VALVE, "capabilities": [_on_off()]})
     out.append({"id": "drain", "name": "Дренаж", "room": room, "type": VALVE,
                 "capabilities": [_on_off()]})
-    out.append({"id": "status", "name": "Контроллер полива", "room": room, "type": "devices.types.sensor",
-                "description": "Открыто — открыт хотя бы один клапан грядки. Закрыто — все восемь клапанов закрыты.",
-                "properties": [_event("open", ["opened", "closed"])]})
+    out.append(controller_card(room=room))
     out.append({"id": "rain_sensor", "name": "Датчик дождя полива", "room": room, "type": "devices.types.sensor",
                 "description": "Открыто — датчик обнаружил дождь. Закрыто — датчик сухой.",
                 "properties": [_event("open", ["opened", "closed"])]})

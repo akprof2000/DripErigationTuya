@@ -11,7 +11,7 @@ class AliceLink {
   static AliceLink* open();   // /alice.json on SD takes precedence over LittleFS
   void publish(const Device& device, JsonObjectConst full, JsonObjectConst changes);
   void handle(Device& device, bool valvesReady);   // only the irrigation task touches Device
-  bool pauseForOta();
+  bool pauseNetwork();
   void resume() { _paused = false; }
 
  private:

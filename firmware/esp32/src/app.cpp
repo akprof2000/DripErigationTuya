@@ -5,6 +5,10 @@
 #include "log.h"
 #include "storage.h"
 
+#if LOG_LEVEL == LOG_LEVEL_NONE
+#include <esp_log.h>
+#endif
+
 static const char* CREDS = "/tuya.json";
 static const char* TUYA_STATE = "/tuya_state.json";
 static const char* STATE = "/state.json";
@@ -23,6 +27,9 @@ bool App::loadCreds(String& pid, String& uuid, String& authkey) {
 }
 
 void App::setup() {
+#if LOG_LEVEL == LOG_LEVEL_NONE
+  esp_log_level_set("*", ESP_LOG_NONE);  // штатный вывод SDK после запуска приложения
+#endif
   s_app = this;
   Serial.begin(115200);
   delay(300);
@@ -50,14 +57,20 @@ void App::setup() {
     _tuya->begin();
     _tuya->onConnected = [this]() { onConnected(); };
     _tuya->onDps = [this](JsonObjectConst dps) { onDps(dps); };
+#if LOG_LEVEL >= LOG_LEVEL_WARN
     _tuya->onReset = []() { LOG_W("tuya: устройство удалено из приложения, ждём новую привязку"); };
+#endif
+#if LOG_LEVEL >= LOG_LEVEL_INFO
     _tuya->onQrcode = [](const String& url) { LOG_I("tuya: привязка — QR %s", url.c_str()); };
+#endif
     _wifi.setQrUrl(_tuya->qrUrl());   // QR привязки — на странице портала
     _ota = new Ota(*_tuya, FW_VERSION);
     _ota->onBeforeReboot = [this]() { shutdown(); };
     if (_alice) {
-      _ota->networkReady = [this]() { return _alice->pauseForOta(); };
+      _ota->networkReady = [this]() { return _alice->pauseNetwork(); };
       _ota->releaseNetwork = [this]() { _alice->resume(); };
+      _tuya->networkReady = _ota->networkReady;
+      _tuya->releaseNetwork = _ota->releaseNetwork;
     }
     _tuya->onProtocol = [this](int p, JsonObjectConst d) { _ota->onProtocol(p, d); };
   } else {
@@ -91,6 +104,7 @@ void App::loop() {
     shutdown();
     ESP.restart();
   }
+  if (_tuya) _tuya->setPaused(!up);
   if (up) {
     if (!_ntpStarted) { _ntpStarted = true; _clock.startNtp(); }
     _clock.tick();
@@ -99,9 +113,6 @@ void App::loop() {
       if (_tuya->online() && _outbox->count())
         _outbox->flush([this](JsonObjectConst d, uint32_t t) { return _tuya->push(d, t); }, _clock.unix());
     }
-  } else if (_tuya && _tuya->online()) {
-    _tuya->setPaused(true);    // Wi-Fi пропал — не ждём таймаута MQTT
-    _tuya->setPaused(false);
   }
   if (_ota) _ota->tick(up && _tuya->online(), _bootConfirmed);
   bool online = _tuya && _tuya->online();
@@ -117,25 +128,17 @@ void App::loop() {
   if (_alice) _alice->handle(*_dev, _hw.pcfOk());
   _dev->tick(millis(), _clock.unix());
 
-  JsonDocument changed;
-  JsonObject ch = changed.to<JsonObject>();
-  _dev->report(ch, false);
-  if (_alice) _alice->publish(*_dev, _dev->reportedState(), ch);
-  bool qualityChanged = addSysInfo(ch, false);
-  if (ch.size()) queue(ch, qualityChanged);
+  reportState(false);
   // 🔄 фильтр видит только изменившиеся DP, поэтому раз в минуту прогоняем полный снимок:
   // иначе постоянное значение (та же влажность 44 % часами) не попадало бы в облачную
   // статистику по maxAge, и в почасовых графиках панели были бы дыры
-  if (_upSec - _refreshAt >= REPORT_REFRESH_EVERY_S) {
+  if (!_retryReport && _upSec - _refreshAt >= REPORT_REFRESH_EVERY_S) {
     _refreshAt = _upSec;
-    JsonDocument all;
-    JsonObject a = all.to<JsonObject>();
-    _dev->snapshot(a);
-    queue(a, false);
+    _retryReport = !queue(_dev->reportedState(), false);
   }
   sendEvents();
 
-#if LOG_LEVEL >= 4
+#if LOG_LEVEL >= LOG_LEVEL_DEBUG
   if (_upSec % 2 == 0) {   // отладка датчиков: сырые АЦП всех каналов
     char line[96];
     int n = 0;
@@ -171,14 +174,9 @@ void App::updateFaults() {
 // ---------------------------------------------------------------- облако
 void App::onConnected() {
   if (_wifi.portalActive() && _wifi.connected()) _wifi.stopPortal();   // привязаны — портал больше не нужен
-  size_t pending = _outbox->count();
+  [[maybe_unused]] const size_t pending = _outbox->count();
   _outbox->flush([this](JsonObjectConst d, uint32_t t) { return _tuya->push(d, t); }, _clock.unix());
-  JsonDocument full;
-  JsonObject o = full.to<JsonObject>();
-  _dev->report(o, true);
-  if (_alice) _alice->publish(*_dev, _dev->reportedState(), o);
-  addSysInfo(o, true);
-  queue(o, true);
+  reportState(true);
   LOG_I("облако: подключено, из очереди отправлено %u, свободно %u байт", (unsigned)pending,
         (unsigned)ESP.getFreeHeap());
   if (_ota) _ota->onConnected();
@@ -202,67 +200,72 @@ void App::onDps(JsonObjectConst dps) {
     }
   }
   if (applied) {   // сразу отчитаться, чтобы панель увидела новое состояние
-    JsonDocument changed;
-    JsonObject ch = changed.to<JsonObject>();
-    _dev->report(ch, false);
-    if (_alice) _alice->publish(*_dev, _dev->reportedState(), ch);
-    // ✅ подтверждение команды: приложение повторяет её, пока устройство не вернёт то же значение
-    JsonDocument snapDoc;
-    JsonObject snap = snapDoc.to<JsonObject>();
-    _dev->snapshot(snap);
-    for (JsonVariantConst c : ack) {
-      const char* code = c.as<const char*>();
-      if (!snap[code].isNull()) ch[code] = snap[code];
-    }
-    addSysInfo(ch, false);
-    if (ch.size()) queue(ch, true);
+    reportState(ackDoc.overflowed(), ack);
     sendEvents();
   }
 }
 
-void App::queue(JsonObjectConst packet, bool full) {
-  JsonDocument filtered;
-  JsonObject f = filtered.to<JsonObject>();
-  _reporter.filter(packet, _upSec, full, f);
-  if (f.size() == 0) return;
-#if LOG_LEVEL >= 4
+void App::reportState(bool full, JsonArrayConst acknowledge) {
+  full = full || _retryReport;
+  _retryReport = true;  // A failed snapshot or delivery is retried in full on the next tick.
+  JsonDocument changed;
+  JsonObject ch = changed.to<JsonObject>();
+  if (!_dev->report(ch, full)) return;
+  JsonObjectConst current = _dev->reportedState();
+  if (_alice) _alice->publish(*_dev, current, ch);
+  for (JsonVariantConst item : acknowledge) {
+    const char* code = item.as<const char*>();
+    if (!current[code].isNull()) ch[code] = current[code];
+  }
+  bool qualityChanged = false;
+  if (!addSysInfo(ch, full, qualityChanged) || changed.overflowed()) return;
+  _retryReport = !queue(ch, full || qualityChanged || !acknowledge.isNull());
+}
+
+bool App::queue(JsonObjectConst packet, bool full) {
+  if (!packet.size()) return true;
+  JsonDocument byId;
+  JsonObject ids = byId.to<JsonObject>();
   {
+    JsonDocument filtered;
+    JsonObject f = filtered.to<JsonObject>();
+    _reporter.filter(packet, _upSec, full, f);
+    if (filtered.overflowed()) return false;
+    if (!f.size()) return true;
+#if LOG_LEVEL >= LOG_LEVEL_DEBUG
     String dbg;
     serializeJson(f, dbg);
     LOG_D("dp → %s", dbg.c_str());
-  }
 #endif
-  JsonDocument byId;
-  JsonObject ids = byId.to<JsonObject>();
-  if (dp::encodeIds(f, ids) == 0) return;
+    if (dp::encodeIds(f, ids) != f.size() || byId.overflowed()) return false;
+  }
   uint32_t unix = _clock.unix();
   if (_tuya && _tuya->online() && _outbox->count() == 0) {
-    if (_tuya->push(ids, 0)) return;
+    if (_tuya->push(ids, 0)) return true;
   }
-  _outbox->put(ids, unix);   // нет связи (или очередь не пуста — порядок важен)
+  return _outbox->put(ids, unix);
 }
 
 void App::sendEvents() {
-  String ev;
-  while (_dev->popEvent(ev)) {
+  while (const String* event = _dev->peekEvent()) {
     JsonDocument p;
     JsonObject o = p.to<JsonObject>();
-    dp::putString(o, "event", ev);
-    queue(o, true);
+    dp::putString(o, "event", *event);
+    if (p.overflowed() || !o["event"].as<JsonString>().size() || !queue(o, true)) break;
+    _dev->dropEvent();
   }
 }
 
-bool App::addSysInfo(JsonObject packet, bool full) {
+bool App::addSysInfo(JsonObject packet, bool full, bool& qualityChanged) {
   uint32_t sampled = _dev->sampledAt();
   uint8_t mask = _dev->soilMask();
-  bool changed = _lastSampleReady != bool(sampled) || mask != _lastSoilMask;
-  if (!full && !changed && _sysAt && _upSec - _sysAt < SYS_INFO_EVERY_S) return false;
+  qualityChanged = _lastSampleReady != bool(sampled) || mask != _lastSoilMask;
+  if (!full && !qualityChanged && _sysAt && _upSec - _sysAt < SYS_INFO_EVERY_S) return true;
   // Tuya retains individual DPs. Recovery must replace every newly available
   // reading in the same report as its validity bit, even below reporter.delta.
-  if (changed && !full) _dev->snapshot(packet);
-  _lastSoilMask = mask;
-  _lastSampleReady = bool(sampled);
-  _sysAt = _upSec;
+  if (qualityChanged && !full) {
+    for (JsonPairConst reading : _dev->reportedState()) packet[reading.key()] = reading.value();
+  }
   JsonDocument extra;
   extra["heap"] = ESP.getFreeHeap();
   extra["heap_min"] = ESP.getMinFreeHeap();
@@ -276,10 +279,16 @@ bool App::addSysInfo(JsonObject packet, bool full) {
   extra["soil_mask"] = mask;
   if (sampled) extra["sampled_at"] = sampled;
   else extra["sampled_at"] = nullptr;
-  dp::putString(packet, "sys_info", _dev->sysInfo(_clock.unix(), extra.as<JsonObjectConst>()));
+  if (extra.overflowed()) return false;
+  String info = _dev->sysInfo(_clock.unix(), extra.as<JsonObjectConst>());
+  if (info.isEmpty()) return false;
+  dp::putString(packet, "sys_info", info);
+  _lastSoilMask = mask;
+  _lastSampleReady = bool(sampled);
+  _sysAt = _upSec;
   LOG_I("sys_info: heap %u, min %u, max block %u, rssi %d, очередь %u", (unsigned)ESP.getFreeHeap(),
         (unsigned)ESP.getMinFreeHeap(), (unsigned)ESP.getMaxAllocHeap(), _wifi.rssi(), (unsigned)_outbox->count());
-  return changed;
+  return true;
 }
 
 void App::shutdown() {
@@ -322,20 +331,21 @@ void App::tickSerial() {
     cmd.trim();
     if (cmd == "relays") relayTest();
     else if (cmd == "state") {
-      String v;
-      for (uint8_t i = 0; i < Hardware::N; i++) v += _hw.valveOpen(i) ? '1' : '0';
-      LOG_I("состояние: клапаны %s, насос %d, налив %d, дренаж %d, GPIO насос %d налив %d дренаж %d", v.c_str(),
-            _hw.pumpOn(), _hw.fillOn(), _hw.drainOn(), digitalRead(pins::PUMP), digitalRead(pins::FILL),
-            digitalRead(pins::DRAIN));
+      char valves[Hardware::N + 1] = {};
+      for (uint8_t i = 0; i < Hardware::N; i++) valves[i] = _hw.valveOpen(i) ? '1' : '0';
+      Serial.printf("состояние: клапаны %s, насос %d, налив %d, дренаж %d, GPIO насос %d налив %d дренаж %d\n",
+                    valves, _hw.pumpOn(), _hw.fillOn(), _hw.drainOn(), digitalRead(pins::PUMP),
+                    digitalRead(pins::FILL), digitalRead(pins::DRAIN));
     }
     else if (cmd == "flow") {
       uint32_t ago = _hw.msSinceLastPulse();
-      LOG_I("расходомер: импульсов %lu (%.3f л), %.2f л/мин, последний %s назад, GPIO%d = %d",
-            (unsigned long)_hw.totalPulses(), _hw.totalPulses() / PULSES_PER_LITER, _hw.flowLpm(),
-            ago == 0xFFFFFFFF ? "никогда" : (String(ago / 1000.0f, 1) + " с").c_str(), pins::FLOW,
-            digitalRead(pins::FLOW));
+      const auto pulses = _hw.totalPulses();
+      Serial.printf("расходомер: импульсов %lu (%.3f л), %.2f л/мин, последний %s назад, GPIO%d = %d\n",
+                    (unsigned long)pulses, pulses / PULSES_PER_LITER, _hw.flowLpm(),
+                    ago == 0xFFFFFFFF ? "никогда" : (String(ago / 1000.0f, 1) + " с").c_str(),
+                    pins::FLOW, digitalRead(pins::FLOW));
     }
-    else if (cmd.length()) LOG_W("команда «%s» не знакома (есть: relays, state, flow)", cmd.c_str());
+    else if (cmd.length()) Serial.printf("команда «%s» не знакома (есть: relays, state, flow)\n", cmd.c_str());
   }
 }
 
@@ -343,16 +353,17 @@ void App::relayTest() {
   auto hold = [](uint32_t ms) {
     for (uint32_t t = 0; t < ms; t += 100) { esp_task_wdt_reset(); delay(100); }
   };
+  Serial.print("тест реле начат\n");
   _hw.allOff();
   for (uint8_t i = 0; i < Hardware::N; i++) {
-    LOG_I("тест: клапан %u ВКЛ", i + 1);
+    Serial.printf("тест: клапан %u ВКЛ\n", (unsigned)i + 1);
     _hw.setValve(i, true);
     hold(1500);
     _hw.setValve(i, false);
     hold(500);
   }
-  LOG_I("тест: насос ВКЛ");   _hw.setPump(true);  hold(1500); _hw.setPump(false);  hold(500);
-  LOG_I("тест: налив ВКЛ");   _hw.setFill(true);  hold(1500); _hw.setFill(false);  hold(500);
-  LOG_I("тест: дренаж ВКЛ");  _hw.setDrain(true); hold(1500); _hw.setDrain(false);
-  LOG_I("тест реле закончен");
+  Serial.print("тест: насос ВКЛ\n");   _hw.setPump(true);  hold(1500); _hw.setPump(false);  hold(500);
+  Serial.print("тест: налив ВКЛ\n");   _hw.setFill(true);  hold(1500); _hw.setFill(false);  hold(500);
+  Serial.print("тест: дренаж ВКЛ\n");  _hw.setDrain(true); hold(1500); _hw.setDrain(false);
+  Serial.print("тест реле закончен\n");
 }

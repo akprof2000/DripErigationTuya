@@ -99,7 +99,12 @@ void putEnum(JsonObject out, const char* code, const char* value) {
 void putString(JsonObject out, const char* code, const String& value) {
   const DpInfo* d = need(code, DpType::String, DpType::String, "string");
   if (!d) return;
-  out[d->code] = utf8Cut(value, d->maxlen);
+  if (value.length() <= d->maxlen) {
+    out[d->code] = value;
+  } else {
+    String shortened = utf8Cut(value, d->maxlen);
+    if (!shortened.isEmpty()) out[d->code] = shortened;
+  }
 }
 
 void putRaw(JsonObject out, const char* code, const uint8_t* data, size_t len) {
@@ -147,7 +152,7 @@ size_t encodeIds(JsonObjectConst in, JsonObject out) {
       LOG_W("dp: пропущен неизвестный код %s", kv.key().c_str());
       continue;
     }
-    out[String(d->id)].set(kv.value());
+    if (!out[String(d->id)].set(kv.value())) return n;
     n++;
   }
   return n;

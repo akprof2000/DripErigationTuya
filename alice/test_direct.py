@@ -39,7 +39,8 @@ class DirectTest(unittest.TestCase):
         self.frames = []
         self.pushes = []
         self.enterContext(patch.dict(os.environ, {"ALICE_TRANSPORT": "direct", "ALICE_DEVICE_TOKEN": "device-secret",
-                                                  "ALICE_DIRECT_CONTROL": "0", "ALICE_DIALOG_TOKEN": "dialog-secret"}))
+                                                  "ALICE_DIRECT_CONTROL": "0", "ALICE_DIALOG_TOKEN": "dialog-secret",
+                                                  "ALICE_HOME_CONTROLLER_ONLY": "0"}))
         self.enterContext(patch.object(direct, "get_store", return_value=self.store))
         self.enterContext(patch.object(index, "post_callback", side_effect=lambda devices, ts: self.pushes.append(devices)))
         self.discovery = self.enterContext(patch.object(index, "post_discovery", return_value=202))
@@ -382,6 +383,90 @@ class DirectTest(unittest.TestCase):
         os.environ["YANDEX_SKILL_ID"] = "second-skill"
         self.assertEqual(self.timer(), "sent")
         self.assertEqual(self.store.row["discovery_sent"]["skill_id"], "second-skill")
+
+    def test_controller_only_home_routes_and_legacy_transport(self):
+        os.environ.update(ALICE_HOME_CONTROLLER_ONLY="1", ALICE_DIRECT_CONTROL="1")
+        cards = call("/v1.0/user/devices", "GET")[1]["payload"]["devices"]
+        old = next(card for card in mapping.devices({}) if card["id"] == "status")
+        self.assertEqual(cards, [dict(old, name="Капельный полив", status_info={"reportable": True})])
+        self.ready()
+        self.report(dict(snapshot(), valve_8="forced_open", rain=False))
+        ids = [{"id": device} for device in direct.DEVICE_IDS]
+        query = call("/v1.0/user/devices/query", body={"devices": ids})[1]["payload"]["devices"]
+        for device, result in zip(ids, query, strict=True):
+            if device["id"] == "status":
+                self.assertEqual(result["properties"][0]["state"], {"instance": "open", "value": "opened"})
+            else:
+                self.assertEqual(result, dict(device, error_code="DEVICE_NOT_FOUND"))
+        capability = {"type": mapping.ON_OFF, "state": {"instance": "on", "value": True}}
+        actions = {"payload": {"devices": [dict(d, capabilities=[capability]) for d in ids]}}
+        for _ in range(2):
+            results = call("/v1.0/user/devices/action", body=actions)[1]["payload"]["devices"]
+            for device, result in zip(ids, results, strict=True):
+                code = "INVALID_ACTION" if device["id"] == "status" else "DEVICE_NOT_FOUND"
+                self.assertEqual(result, dict(device, action_result={"status": "ERROR", "error_code": code}))
+        self.assertFalse(self.frames)
+        self.assertFalse(self.store.row.get("receipts"))
+        question = {"request": {"command": "Какая влажность у кабачков?"}}
+        reply = call("/dialog/dialog-secret", body=question, token=False)[1]["response"]["text"]
+        self.assertIn("43", reply)
+        with patch.dict(os.environ, ALICE_TRANSPORT="tuya"), patch.object(index, "tuya", return_value=FakeTuya()):
+            self.assertEqual(call("/v1.0/user/devices", "GET")[1]["payload"]["devices"], mapping.devices(STATUS))
+            self.assertEqual(self.action("bed_8_auto"), {"status": "DONE"})
+
+    def test_switching_home_catalog_retries_discovery_and_state_both_ways(self):
+        self.ready()
+        self.timer()
+        self.discovery.reset_mock()
+        for only in (True, False):
+            with self.subTest(controller_only=only):
+                os.environ["ALICE_HOME_CONTROLLER_ONLY"] = "1" if only else "0"
+                self.pushes.clear()
+                self.report(dict(snapshot(), valve_8="forced_open" if only else "forced_close"))
+                self.discovery.side_effect = TimeoutError()
+                with self.assertRaises(TimeoutError):
+                    self.timer()
+                self.assertFalse(self.pushes)
+                self.discovery.side_effect = None
+                with patch.object(index, "post_callback", side_effect=TimeoutError()):
+                    with self.assertRaises(TimeoutError):
+                        self.timer()
+                marker = self.store.row["discovery_sent"]
+                self.assertEqual(marker["catalog_version"], 4 if only else 3)
+                self.assertEqual(self.timer(), "sent")
+                self.assertEqual([d["id"] for d in self.pushes[-1]], ["status"] if only else list(direct.DEVICE_IDS))
+                self.assertEqual(self.timer(), "unchanged")
+                self.assertEqual(self.discovery.call_count, 2)
+                self.discovery.reset_mock()
+                if only:
+                    self.report(dict(snapshot(), valve_8="forced_open", humidity_1=1, name_3="Фасоль"))
+                    self.assertEqual(self.timer(), "unchanged")
+                    self.assertEqual(len(self.pushes), 1)
+                    self.discovery.assert_not_called()
+
+    def test_rollback_after_unconfirmed_discovery_reannounces_the_original_catalog(self):
+        self.ready()
+        self.timer()
+        self.discovery.reset_mock()
+        with patch.dict(os.environ, ALICE_HOME_CONTROLLER_ONLY="1"):
+            self.discovery.side_effect = TimeoutError()
+            with self.assertRaises(TimeoutError):
+                self.timer()
+        self.discovery.side_effect = None
+        self.assertEqual(self.timer(), "sent")
+        self.assertEqual(self.discovery.call_count, 2)
+        self.assertEqual([d["id"] for d in self.pushes[-1]], list(direct.DEVICE_IDS))
+        self.assertEqual(self.timer(), "unchanged")
+
+    def test_controller_only_preserves_availability_until_discovery_is_accepted(self):
+        os.environ["ALICE_HOME_CONTROLLER_ONLY"] = "1"
+        self.ready()
+        self.ws("DISCONNECT")
+        self.assertFalse(self.pushes)
+        self.timer()
+        self.assertEqual(self.pushes, [[{"id": "status", "status": "online"}],
+                                      [{"id": "status", "status": "offline"}]])
+        self.assertEqual(direct.query([{"id": "status"}]), [{"id": "status", "error_code": "DEVICE_UNREACHABLE"}])
 
     def test_previous_catalog_gets_one_discovery_then_initial_rain_even_without_a_new_frame(self):
         self.ready()

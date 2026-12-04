@@ -27,5 +27,6 @@ class Outbox {
   fs::FS& _fs;
   String _path;
   size_t _count = 0;
-  void trimIfNeeded();
+  bool _indexed = false;
+  bool trim(size_t size);
 };

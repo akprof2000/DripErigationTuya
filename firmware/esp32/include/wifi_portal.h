@@ -46,10 +46,13 @@ class WifiLink {
   char _apName[24] = "";
   DNSServer* _dns = nullptr;
   WebServer* _srv = nullptr;
-  String _opts;                     // <option> списка сетей
+  static constexpr size_t MAX_NETWORKS = 12;
+  struct Network { char ssid[33]; int8_t rssi; };
+  Network _networks[MAX_NETWORKS];
+  size_t _networkCount = 0;
   String _qrUrl;
-  String qrSvg() const;
+  void sendQrSvg();
   bool save(const String& ssid, const String& pass);
-  String scanOptions();
+  void scanOptions();
   void sendPage();
 };

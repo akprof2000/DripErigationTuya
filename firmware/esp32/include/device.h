@@ -56,10 +56,12 @@ class Device {
   bool restartRequested() const { return _restart; }
 
   // 📊 отчёты: полный снимок / изменения с прошлого отчёта (ключи — коды DP, значения — формат Tuya)
-  void snapshot(JsonObject out);
+  bool snapshot(JsonObject out);
+  // true — снимок и набор изменений построены полностью, включая пустой набор.
   bool report(JsonObject changed, bool full);
   JsonObjectConst reportedState() const { return _lastReport.as<JsonObjectConst>(); }
-  bool popEvent(String& json);                    // события по одному (DP event)
+  const String* peekEvent() const;                // указатель действителен до изменения очереди
+  void dropEvent();
   String sysInfo(uint32_t unix, JsonObjectConst extra);
 
   void loadsOff();
